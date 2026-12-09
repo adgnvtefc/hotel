@@ -1,0 +1,2 @@
+description = "No bare except, and no except block that silently passes or continues."
+run = "{python} -m ruff check --config {suite_dir}/ruff.toml --output-format concise --select E722,S110,S112 ."

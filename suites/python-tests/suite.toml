@@ -1,0 +1,7 @@
+description = "The app's own pytest tests pass."
+tier = "fast"
+
+[[check]]
+name = "pytest"
+run = "{app_python} -m pytest -q"
+ok_exit_codes = [0, 5]  # 5 means pytest found no tests, which is not a failure

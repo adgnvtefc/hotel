@@ -1,0 +1,484 @@
+"""End-to-end: run the real `hotel` command against throwaway apps and check what it does."""
+
+import json
+import socket
+
+import pytest
+
+PASSING = """
+    [[suite]]
+    name = "quick"
+    tier = "fast"
+    [[suite.check]]
+    name = "always-ok"
+    run = "echo fine"
+"""
+
+FAILING = """
+    [[suite]]
+    name = "quick"
+    tier = "fast"
+    [[suite.check]]
+    name = "ok-first"
+    run = "true"
+    [[suite.check]]
+    name = "broken"
+    run = "echo the-reason-it-broke; exit 7"
+"""
+
+
+def test_passing_app_exits_zero(app):
+    app.write("hotel.toml", PASSING)
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "✓ always-ok" in done.stdout
+    assert "PASSED  1 check" in done.stdout
+
+
+def test_failing_check_exits_one_and_shows_why(app):
+    app.write("hotel.toml", FAILING)
+    done = app.hotel("test")
+    assert done.returncode == 1
+    assert "✓ ok-first" in done.stdout
+    assert "✗ broken" in done.stdout
+    assert "exit 7" in done.stdout
+    assert "the-reason-it-broke" in done.stdout
+    assert "FAILED  1 of 2 checks" in done.stdout
+    assert "the-reason-it-broke" in (app.root / ".hotel/logs/quick__broken.log").read_text()
+
+
+def test_no_manifest_is_a_usage_error(app):
+    done = app.hotel("test")
+    assert done.returncode == 2
+    assert "hotel init" in done.stderr
+
+
+def test_full_tier_only_runs_when_asked(app):
+    app.write("hotel.toml", PASSING + """
+        [[suite]]
+        name = "slow"
+        tier = "full"
+        [[suite.check]]
+        name = "expensive"
+        run = "exit 1"
+    """)
+    assert app.hotel("test").returncode == 0
+    full = app.hotel("test", "--full")
+    assert full.returncode == 1
+    assert "✗ expensive" in full.stdout
+    named = app.hotel("test", "slow")
+    assert named.returncode == 1
+    assert "always-ok" not in named.stdout
+
+
+def test_json_output_is_machine_readable(app):
+    app.write("hotel.toml", FAILING)
+    done = app.hotel("test", "--json")
+    data = json.loads(done.stdout)
+    assert done.returncode == 1
+    assert data["ok"] is False
+    broken = data["suites"][0]["checks"][1]
+    assert (broken["name"], broken["exit_code"]) == ("broken", 7)
+    assert "the-reason-it-broke" in broken["tail"]
+    assert json.loads((app.root / ".hotel/last-run.json").read_text()) == data
+
+
+def test_check_that_hangs_is_stopped_at_its_timeout(app):
+    app.write("hotel.toml", """
+        [[suite]]
+        name = "quick"
+        [[suite.check]]
+        name = "hangs"
+        run = "sleep 30"
+        timeout = 1
+    """)
+    done = app.hotel("test")
+    assert done.returncode == 1
+    assert "timed out after 1s" in done.stdout
+
+
+def test_fail_fast_stops_after_first_failure(app):
+    app.write("hotel.toml", """
+        [[suite]]
+        name = "quick"
+        [[suite.check]]
+        name = "first"
+        run = "exit 1"
+        [[suite.check]]
+        name = "second"
+        run = "true"
+    """)
+    done = app.hotel("test", "--fail-fast")
+    assert done.returncode == 1
+    assert "second" not in done.stdout
+
+
+def test_if_changed_skips_until_a_file_is_edited(app):
+    app.write("hotel.toml", PASSING)
+    source = app.write("main.py", "x = 1\n")
+    assert "PASSED" in app.hotel("test", "--if-changed").stdout
+    assert "SKIPPED" in app.hotel("test", "--if-changed").stdout
+    assert "PASSED" in app.hotel("test").stdout  # without the flag it always runs
+    source.write_text("x = 2222\n")
+    assert "PASSED" in app.hotel("test", "--if-changed").stdout
+
+
+def _failed_tests(done) -> set[str]:
+    return {line.split()[1] for line in done.stdout.splitlines() if line.strip().startswith("✗")}
+
+
+def test_shared_python_lint_suite_passes_clean_code_and_names_what_is_wrong(app):
+    app.write("hotel.toml", '[[suite]]\nname = "python-lint"\n')
+    app.write("good.py", "MAX_RETRIES = 7\n\n\ndef too_many(retries):\n    return retries > MAX_RETRIES\n")
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "PASSED  7 checks" in done.stdout
+
+    app.write("pkg/magic.py", "def too_many(retries):\n    return retries > 7\n")
+    done = app.hotel("test")
+    assert done.returncode == 1
+    assert _failed_tests(done) == {"no-magic-numbers"}
+    assert "pkg/magic.py:2" in done.stdout
+
+
+def test_python_lint_allows_literal_numbers_in_test_files(app):
+    app.write("hotel.toml", '[[suite]]\nname = "python-lint"\n')
+    app.write("tests/test_math.py", "def test_sum():\n    assert 2 + 2 == 4\n")
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("code, expected", [
+    ("def broken(:\n    pass\n", "no-broken-code"),
+    ("import os\n", "no-unused-code"),
+    ("def f():\n    try:\n        return 1\n    except:\n        return 2\n", "no-swallowed-errors"),
+    ("def f():\n    breakpoint()\n", "no-debugger-leftovers"),
+    ("def BadName():\n    return None\n", "consistent-naming"),
+    ("def f(items=[]):\n    return items\n", "no-common-bugs"),
+])
+def test_each_python_lint_test_catches_its_own_problem(app, code, expected):
+    app.write("hotel.toml", '[[suite]]\nname = "python-lint"\n')
+    app.write("pkg/thing.py", code)
+    done = app.hotel("test")
+    assert done.returncode == 1
+    assert expected in _failed_tests(done), done.stdout
+
+
+def test_python_lint_skips_kept_old_versions_of_replaced_tests(app):
+    app.write("hotel.toml", '[[suite]]\nname = "python-lint"\n')
+    app.write("suites/flows/signup_old/test_signup.py", "import os\n")
+    assert app.hotel("test").returncode == 0
+
+
+def test_app_suite_can_use_scripts_kept_in_its_own_folder(app):
+    app.write("hotel.toml", '[[suite]]\nname = "rules"\n')
+    app.write("suites/rules/suite.toml", """
+        [[check]]
+        name = "has-readme"
+        run = "{python} {suite_dir}/check.py"
+    """)
+    app.write("suites/rules/check.py", """
+        import os, sys
+        root = os.environ["HOTEL_APP_ROOT"]
+        sys.exit(0 if os.path.exists(os.path.join(root, "README.md")) else "README.md is missing")
+    """)
+    done = app.hotel("test")
+    assert done.returncode == 1
+    assert "README.md is missing" in done.stdout
+    app.write("README.md", "# hi\n")
+    assert app.hotel("test").returncode == 0
+
+
+def _port_is_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _smoke_manifest(port: int, path: str = "") -> str:
+    return f"""
+        [[suite]]
+        name = "smoke"
+        use = "http-smoke"
+        tier = "full"
+        env = {{ HOTEL_SMOKE_URLS = "http://127.0.0.1:{port}/{path}" }}
+        [suite.service]
+        start = "{{python}} -m http.server {port} --bind 127.0.0.1"
+        ready_url = "http://127.0.0.1:{port}/"
+        ready_timeout = 20
+    """
+
+
+def test_end_to_end_suite_starts_the_app_tests_it_and_stops_it(app, free_port):
+    app.write("hotel.toml", _smoke_manifest(free_port, "index.html"))
+    app.write("index.html", "<h1>hello</h1>")
+    done = app.hotel("test", "--full")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "✓ service" in done.stdout and "started" in done.stdout
+    assert "✓ urls" in done.stdout
+    assert not _port_is_open(free_port), "the service was left running"
+
+
+def test_end_to_end_suite_fails_when_the_app_serves_an_error(app, free_port):
+    app.write("hotel.toml", _smoke_manifest(free_port, "missing-page"))
+    done = app.hotel("test", "--full")
+    assert done.returncode == 1
+    assert "FAIL  404" in done.stdout
+    assert not _port_is_open(free_port), "the service was left running"
+
+
+def test_service_that_never_starts_fails_the_suite(app, free_port):
+    app.write("hotel.toml", f"""
+        [[suite]]
+        name = "smoke"
+        tier = "full"
+        [suite.service]
+        start = "echo cannot-start-the-app; exit 3"
+        ready_port = {free_port}
+        ready_timeout = 10
+        [[suite.check]]
+        name = "never-runs"
+        run = "true"
+    """)
+    done = app.hotel("test", "--full")
+    assert done.returncode == 1
+    assert "✗ service" in done.stdout
+    assert "cannot-start-the-app" in done.stdout
+    assert "never-runs" not in done.stdout
+
+
+def test_init_detects_a_python_project(app):
+    app.write("pyproject.toml", "[project]\nname = 'demo'\n")
+    app.write("tests/test_ok.py", "def test_ok():\n    assert True\n")
+    done = app.hotel("init")
+    assert done.returncode == 0
+    assert "python-lint, python-tests" in done.stdout
+    listing = app.hotel("list")
+    assert "python-lint" in listing.stdout and "http-smoke" in listing.stdout
+    assert app.hotel("init").returncode == 2  # refuses to overwrite
+
+
+def test_new_creates_a_runnable_app_suite(app):
+    app.write("hotel.toml", PASSING)
+    assert app.hotel("new", "checkout-flow", "--tier", "full").returncode == 0
+    assert (app.root / "suites/checkout-flow/suite.toml").is_file()
+    done = app.hotel("test", "checkout-flow")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "✓ example" in done.stdout
+    assert app.hotel("test").stdout.count("example") == 0  # full tier, so not in the fast run
+
+
+# --- adding and replacing tests -----------------------------------------------------------
+
+def _add(app, name="has-readme", suite="rules", run="test -f README.md", **extra):
+    args = ["add", name, "--suite", suite, "--run", run,
+            "--description", "The app has a README.", "--why", "Every app should explain itself."]
+    return app.hotel(*args, *extra.pop("more", []), **extra)
+
+
+def test_add_creates_a_test_lists_its_suite_and_records_why(app):
+    app.write("hotel.toml", PASSING)
+    done = _add(app)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Added test rules/has-readme in suites/rules/has-readme" in done.stdout
+    assert "Recorded in suites/changes.txt" in done.stdout
+    record = (app.root / "suites/changes.txt").read_text().splitlines()
+    assert record[-1].split(" | ")[1:] == ["added ", "rules/has-readme", "Every app should explain itself."]
+
+    listing = app.hotel("list")
+    assert "- has-readme  The app has a README." in listing.stdout
+    failing = app.hotel("test")
+    assert failing.returncode == 1 and "✗ has-readme" in failing.stdout
+    app.write("README.md", "# hi\n")
+    assert "✓ has-readme" in app.hotel("test").stdout
+
+
+def test_add_refuses_to_overwrite_an_existing_test(app):
+    app.write("hotel.toml", PASSING)
+    assert _add(app).returncode == 0
+    again = _add(app, run="true")
+    assert again.returncode == 2
+    assert "hotel edit" in again.stderr
+    assert 'run = "test -f README.md"' in (app.root / "suites/rules/has-readme/test.toml").read_text()
+
+
+def test_add_copies_the_files_a_test_needs_into_its_folder(app):
+    app.write("hotel.toml", PASSING)
+    script = app.write("scratch/check.py", "import sys\nsys.exit('script-ran-and-failed')\n")
+    done = _add(app, run="{python} {test_dir}/check.py", more=["--file", str(script)])
+    assert done.returncode == 0, done.stdout + done.stderr
+    script.unlink()  # the copy inside the test folder is the one that runs
+    assert "script-ran-and-failed" in app.hotel("test").stdout
+
+
+def test_edit_replaces_a_test_and_keeps_every_old_version(app):
+    app.write("hotel.toml", PASSING)
+    _add(app, run="echo version-one; exit 1")
+    edit = ["edit", "has-readme", "--suite", "rules", "--description", "Still about the README."]
+    second = app.hotel(*edit, "--run", "echo version-two; exit 1", "--why", "First rewrite.")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "Old version kept in suites/rules/has-readme_old" in second.stdout
+    third = app.hotel(*edit, "--run", "echo version-three", "--why", "Second\nrewrite.")
+    assert "Old version kept in suites/rules/has-readme_old2" in third.stdout
+
+    rules = app.root / "suites/rules"
+    assert "version-one" in (rules / "has-readme_old/test.toml").read_text()
+    assert "version-two" in (rules / "has-readme_old2/test.toml").read_text()
+    assert "version-three" in (rules / "has-readme/test.toml").read_text()
+    done = app.hotel("test")
+    assert done.returncode == 0 and "has-readme_old" not in done.stdout  # old versions never run
+    last = (app.root / "suites/changes.txt").read_text().splitlines()[-1]
+    assert last.endswith("edited | rules/has-readme | Second rewrite. | old version kept as has-readme_old2")
+
+
+def test_edit_only_replaces_tests_that_exist_as_folders(app):
+    app.write("hotel.toml", PASSING + '\n[[suite]]\nname = "rules"\n')
+    app.write("suites/rules/suite.toml", '[[check]]\nname = "by-hand"\nrun = "true"\n')
+    options = ["--suite", "rules", "--run", "true", "--description", "d", "--why", "w"]
+    missing = app.hotel("edit", "nope", *options)
+    assert missing.returncode == 2 and "hotel add" in missing.stderr
+    by_hand = app.hotel("edit", "by-hand", *options)
+    assert by_hand.returncode == 2 and "written by hand" in by_hand.stderr
+    assert not (app.root / "suites/changes.txt").exists()
+
+
+def test_a_bad_file_leaves_the_existing_test_untouched(app):
+    app.write("hotel.toml", PASSING)
+    _add(app)
+    done = app.hotel("edit", "has-readme", "--suite", "rules", "--run", "true",
+                     "--description", "d", "--why", "w", "--file", "does-not-exist.py")
+    assert done.returncode == 2 and "no such file" in done.stderr
+    assert sorted(p.name for p in (app.root / "suites/rules").iterdir()) == ["has-readme", "suite.toml"]
+
+
+def test_shared_tests_go_to_hotels_folder_and_app_tests_stay_in_the_app(app, tmp_path):
+    shared = tmp_path / "shared-suites"
+    shared.mkdir()
+    env = {"HOTEL_SUITES_PATH": str(shared)}
+    app.write("hotel.toml", PASSING)
+    done = _add(app, suite="general", more=["--shared"], env=env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (shared / "general/has-readme/test.toml").is_file()
+    assert "added  | general/has-readme" in (shared / "changes.txt").read_text()
+    assert not (app.root / "suites").exists()
+    assert "✗ has-readme" in app.hotel("test", env=env).stdout  # listed in hotel.toml, so it runs
+
+    in_app = _add(app, name="app-only", suite="general", env=env)
+    assert in_app.returncode == 2 and "--shared" in in_app.stderr  # would hide the shared suite
+    edited = app.hotel("edit", "has-readme", "--suite", "general", "--run", "true",
+                       "--description", "d", "--why", "w", env=env)
+    assert edited.returncode == 0 and (shared / "general/has-readme_old").is_dir()
+
+
+def test_there_is_no_command_that_removes_a_test(app):
+    app.write("hotel.toml", PASSING)
+    for word in ("remove", "delete", "rm"):
+        done = app.hotel(word, "has-readme", "--suite", "rules")
+        assert done.returncode == 2 and "invalid choice" in done.stderr
+
+
+# --- adapters -----------------------------------------------------------------------------
+
+def _stop_event(app, session="s1") -> str:
+    return json.dumps({"session_id": session, "cwd": str(app.root), "hook_event_name": "Stop"})
+
+
+def test_claude_hook_does_nothing_outside_hotel_apps(app):
+    done = app.hotel("hook", "claude", stdin=_stop_event(app))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+
+
+def test_claude_hook_lets_claude_stop_when_checks_pass(app):
+    app.write("hotel.toml", PASSING)
+    done = app.hotel("hook", "claude", stdin=_stop_event(app))
+    assert done.returncode == 0
+    assert "PASSED" in json.loads(done.stdout)["systemMessage"]
+    again = app.hotel("hook", "claude", stdin=_stop_event(app))
+    assert (again.returncode, again.stdout) == (0, "")  # nothing changed, so nothing ran
+
+
+def test_claude_hook_blocks_then_gives_up_after_max_attempts(app):
+    app.write("hotel.toml", "[hotel]\nmax_attempts = 2\n" + FAILING)
+    for attempt in (1, 2):
+        done = app.hotel("hook", "claude", stdin=_stop_event(app))
+        assert done.returncode == 2, "exit 2 is what tells Claude Code to keep working"
+        assert f"fix attempt {attempt} of 2" in done.stderr
+        assert "the-reason-it-broke" in done.stderr
+    released = app.hotel("hook", "claude", stdin=_stop_event(app))
+    assert released.returncode == 0
+    assert "still failing after 2 fix attempts" in json.loads(released.stdout)["systemMessage"]
+
+
+def test_claude_hook_attempts_reset_once_checks_pass(app):
+    app.write("hotel.toml", "[hotel]\nmax_attempts = 2\n" + FAILING)
+    assert app.hotel("hook", "claude", stdin=_stop_event(app)).returncode == 2
+    app.write("hotel.toml", "[hotel]\nmax_attempts = 2\n" + PASSING)
+    assert app.hotel("hook", "claude", stdin=_stop_event(app)).returncode == 0
+    app.write("hotel.toml", "[hotel]\nmax_attempts = 2\n" + FAILING)
+    done = app.hotel("hook", "claude", stdin=_stop_event(app))
+    assert "fix attempt 1 of 2" in done.stderr
+
+
+def test_claude_hook_in_report_mode_never_blocks(app):
+    app.write("hotel.toml", '[hotel]\non_fail = "report"\n' + FAILING)
+    done = app.hotel("hook", "claude", stdin=_stop_event(app))
+    assert done.returncode == 0
+    message = json.loads(done.stdout)["systemMessage"]
+    assert "FAILED" in message and "the-reason-it-broke" in message
+
+
+def test_claude_hook_reports_a_broken_manifest(app):
+    app.write("hotel.toml", '[[suite]]\nname = "ghost"\n')
+    done = app.hotel("hook", "claude", stdin=_stop_event(app))
+    assert done.returncode == 2
+    assert "no suite named 'ghost'" in done.stderr
+
+
+def test_git_hook_stops_a_commit_until_checks_pass(app):
+    app.write("hotel.toml", FAILING)
+    assert app.git("init", "-q").returncode == 0
+    installed = app.hotel("install", "git")
+    assert installed.returncode == 0, installed.stderr
+    assert "pre-commit hook installed" in installed.stdout
+
+    app.git("add", "-A")
+    blocked = app.git("commit", "-q", "-m", "first")
+    assert blocked.returncode != 0
+    assert "the-reason-it-broke" in blocked.stderr
+    assert app.git("rev-parse", "HEAD").returncode != 0, "the commit must not exist"
+
+    app.write("hotel.toml", PASSING)
+    app.git("add", "-A")
+    allowed = app.git("commit", "-q", "-m", "first")
+    assert allowed.returncode == 0, allowed.stderr
+    assert app.git("rev-parse", "HEAD").returncode == 0
+
+
+def test_git_hook_in_report_mode_lets_the_commit_through(app):
+    app.write("hotel.toml", '[hotel]\non_fail = "report"\n' + FAILING)
+    app.git("init", "-q")
+    app.hotel("install", "git")
+    app.git("add", "-A")
+    done = app.git("commit", "-q", "-m", "first")
+    assert done.returncode == 0, done.stderr
+    assert "FAILED" in done.stderr
+
+
+def test_git_install_leaves_someone_elses_hook_alone(app):
+    app.write("hotel.toml", PASSING)
+    app.git("init", "-q")
+    theirs = app.write(".git/hooks/pre-commit", "#!/bin/sh\necho theirs\n")
+    done = app.hotel("install", "git")
+    assert "left alone" in done.stdout
+    assert theirs.read_text() == "#!/bin/sh\necho theirs\n"
+
+
+def test_install_claude_and_agents_write_project_files(app):
+    app.write("hotel.toml", PASSING)
+    done = app.hotel("install", "claude", "agents")
+    assert done.returncode == 0, done.stderr
+    settings = json.loads((app.root / ".claude/settings.json").read_text())
+    assert settings["hooks"]["Stop"][0]["hooks"][0]["command"] == "hotel hook claude"
+    assert "hotel test" in (app.root / "AGENTS.md").read_text()

@@ -1,0 +1,7 @@
+description = "Level 1, lint: the Python code is clean. Each test turns on one group of ruff's rules."
+tier = "fast"
+
+# The tests are the folders next to this file. Each runs ruff (a Python linter that ships
+# with hotel) with ruff.toml from this folder, so every app is held to the same rules.
+# An app's own ruff settings are not used here. To exempt one line, end it with
+# `# noqa: RULE` (for example `# noqa: PLR2004`), which stays visible in the code.

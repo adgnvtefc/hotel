@@ -1,0 +1,2 @@
+description = "No unused imports, unused variables or functions defined twice."
+run = "{python} -m ruff check --config {suite_dir}/ruff.toml --output-format concise --select F401,F811,F841,F842 ."

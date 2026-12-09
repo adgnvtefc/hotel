@@ -1,0 +1,368 @@
+"""Running suites: start any service a suite needs, run its checks, collect results."""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Sequence
+
+from . import state
+from .config import App, Check, ConfigError, Service, Suite, load_app
+
+TAIL_LINES = 40
+
+
+@dataclass
+class CheckResult:
+    name: str
+    ok: bool
+    duration: float
+    exit_code: int | None = None
+    log: str | None = None  # path relative to the app root
+    tail: str = ""
+    note: str = ""
+
+
+@dataclass
+class SuiteResult:
+    name: str
+    tier: str
+    source: str
+    checks: list[CheckResult] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return all(check.ok for check in self.checks)
+
+
+@dataclass
+class RunResult:
+    app: str
+    tier: str
+    suites: list[SuiteResult] = field(default_factory=list)
+    duration: float = 0.0
+    skipped: bool = False
+    reason: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return all(suite.ok for suite in self.suites)
+
+    @property
+    def checks(self) -> list[CheckResult]:
+        return [check for suite in self.suites for check in suite.checks]
+
+    @property
+    def failed(self) -> list[CheckResult]:
+        return [check for check in self.checks if not check.ok]
+
+    def to_dict(self) -> dict:
+        return {
+            "app": self.app,
+            "tier": self.tier,
+            "ok": self.ok,
+            "skipped": self.skipped,
+            "reason": self.reason,
+            "duration": round(self.duration, 3),
+            "suites": [
+                {
+                    "name": suite.name,
+                    "tier": suite.tier,
+                    "source": suite.source,
+                    "ok": suite.ok,
+                    "checks": [
+                        {
+                            "name": check.name,
+                            "ok": check.ok,
+                            "exit_code": check.exit_code,
+                            "duration": round(check.duration, 3),
+                            "note": check.note,
+                            "log": check.log,
+                            "tail": "" if check.ok else check.tail,
+                        }
+                        for check in suite.checks
+                    ],
+                }
+                for suite in self.suites
+            ],
+        }
+
+
+OnSuite = Callable[[Suite], None]
+OnCheck = Callable[[Suite, CheckResult], None]
+
+
+def select_suites(app: App, names: Sequence[str], tier: str) -> list[Suite]:
+    """Named suites run whatever their tier; otherwise `fast` runs fast suites and `full` runs all."""
+    if names:
+        by_name = {suite.name: suite for suite in app.suites}
+        missing = [name for name in names if name not in by_name]
+        if missing:
+            listed = ", ".join(by_name) or "none"
+            raise ConfigError(
+                f"no suite named {', '.join(missing)} in this app's hotel.toml (it lists: {listed})."
+            )
+        return [by_name[name] for name in names]
+    if tier == "full":
+        return list(app.suites)
+    return [suite for suite in app.suites if suite.tier == "fast"]
+
+
+def run(
+    root: Path,
+    names: Sequence[str] = (),
+    tier: str = "fast",
+    if_changed: bool = False,
+    fail_fast: bool = False,
+    on_suite: OnSuite | None = None,
+    on_check: OnCheck | None = None,
+) -> RunResult:
+    """Load the app at `root` and run its suites. This is the entry point every adapter uses."""
+    app = load_app(root)
+    suites = select_suites(app, names, tier)
+    whole_tier = not names
+    stamp = state.fingerprint(root) if whole_tier else None
+
+    if if_changed and stamp and state.load(root).get("passed", {}).get(tier) == stamp:
+        return RunResult(
+            app=root.name, tier=tier, skipped=True,
+            reason="nothing changed since the last passing run",
+        )
+
+    result = execute(app, suites, tier, fail_fast, on_suite, on_check)
+
+    if whole_tier:
+        saved = state.load(root)
+        passed = saved.setdefault("passed", {})
+        if result.ok:
+            passed[tier] = stamp
+            if tier == "full":
+                passed["fast"] = stamp
+        else:
+            passed.pop(tier, None)
+        state.save(root, saved)
+    state.write_last_run(root, result.to_dict())
+    return result
+
+
+def execute(
+    app: App,
+    suites: Sequence[Suite],
+    tier: str,
+    fail_fast: bool = False,
+    on_suite: OnSuite | None = None,
+    on_check: OnCheck | None = None,
+) -> RunResult:
+    began = time.monotonic()
+    logs = state.logs_dir(app.root)
+    result = RunResult(app=app.root.name, tier=tier)
+    stop = False
+
+    for suite in suites:
+        if stop:
+            break
+        if on_suite:
+            on_suite(suite)
+        outcome = SuiteResult(name=suite.name, tier=suite.tier, source=suite.source)
+        result.suites.append(outcome)
+
+        def record(check_result: CheckResult, suite: Suite = suite, outcome: SuiteResult = outcome) -> None:
+            outcome.checks.append(check_result)
+            if on_check:
+                on_check(suite, check_result)
+
+        subs = _placeholders(app.root, suite)
+        env = _environment(app.root, suite, tier)
+        service_proc = None
+        try:
+            if suite.service:
+                service_proc, started = _start_service(suite, subs, env, app.root, logs)
+                record(started)
+                if not started.ok:
+                    stop = fail_fast
+                    continue
+            for check in suite.checks:
+                check_result = _run_check(suite, check, subs, env, app.root, logs)
+                record(check_result)
+                if not check_result.ok and fail_fast:
+                    stop = True
+                    break
+        finally:
+            if service_proc is not None:
+                _kill_group(service_proc)
+
+    result.duration = time.monotonic() - began
+    return result
+
+
+def app_python(root: Path) -> str:
+    """The command for the app's own Python, so its installed packages (pytest etc.) are found."""
+    for candidate in (root / ".venv" / "bin" / "python", root / "venv" / "bin" / "python"):
+        if candidate.is_file():
+            return shlex.quote(str(candidate))
+    if (root / "uv.lock").is_file() and shutil.which("uv"):
+        return "uv run python"
+    return "python3" if shutil.which("python3") else shlex.quote(sys.executable)
+
+
+def _placeholders(root: Path, suite: Suite) -> dict[str, str]:
+    return {
+        "{app}": shlex.quote(str(root)),
+        "{suite_dir}": shlex.quote(str(suite.dir or root)),
+        "{python}": shlex.quote(sys.executable),
+        "{app_python}": app_python(root),
+    }
+
+
+def _expand(command: str, subs: dict[str, str]) -> str:
+    for key, value in subs.items():
+        command = command.replace(key, value)
+    return command
+
+
+def _environment(root: Path, suite: Suite, tier: str) -> dict[str, str]:
+    env = dict(os.environ)
+    env.update(
+        HOTEL="1",
+        HOTEL_APP_ROOT=str(root),
+        HOTEL_SUITE=suite.name,
+        HOTEL_SUITE_DIR=str(suite.dir or root),
+        HOTEL_TIER=tier,
+    )
+    env.update(suite.env)
+    return env
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-") or "unnamed"
+
+
+def _run_check(
+    suite: Suite, check: Check, subs: dict[str, str], env: dict[str, str], root: Path, logs: Path
+) -> CheckResult:
+    log_path = logs / f"{_slug(suite.name)}__{_slug(check.name)}.log"
+    began = time.monotonic()
+    timed_out = False
+    test_dir = str(check.dir or suite.dir or root)
+    subs = {**subs, "{test_dir}": shlex.quote(test_dir)}
+    env = {**env, "HOTEL_TEST_DIR": test_dir, **check.env}
+    with log_path.open("wb") as log:
+        proc = subprocess.Popen(
+            _expand(check.run, subs), shell=True, cwd=root, env=env,
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            code: int | None = proc.wait(timeout=check.timeout)
+        except subprocess.TimeoutExpired:
+            timed_out, code = True, None
+        finally:
+            if proc.poll() is None:
+                _kill_group(proc)
+    ok = not timed_out and code in check.ok_exit_codes
+    return CheckResult(
+        name=check.name,
+        ok=ok,
+        duration=time.monotonic() - began,
+        exit_code=code,
+        log=os.path.relpath(log_path, root),
+        tail="" if ok else _tail(log_path),
+        note=f"timed out after {check.timeout:g}s" if timed_out else "",
+    )
+
+
+def _start_service(
+    suite: Suite, subs: dict[str, str], env: dict[str, str], root: Path, logs: Path
+) -> tuple[subprocess.Popen | None, CheckResult]:
+    service = suite.service
+    assert service is not None
+    began = time.monotonic()
+    if _is_ready(service):
+        return None, CheckResult("service", True, 0.0, note="already running, reused")
+
+    log_path = logs / f"{_slug(suite.name)}__service.log"
+    rel_log = os.path.relpath(log_path, root)
+    with log_path.open("wb") as log:
+        proc = subprocess.Popen(
+            _expand(service.start, subs), shell=True, cwd=root, env={**env, **service.env},
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    def failed(note: str) -> tuple[None, CheckResult]:
+        _kill_group(proc)
+        return None, CheckResult(
+            "service", False, time.monotonic() - began, exit_code=proc.returncode,
+            log=rel_log, tail=_tail(log_path), note=note,
+        )
+
+    while time.monotonic() - began < service.ready_timeout:
+        if _is_ready(service):
+            return proc, CheckResult(
+                "service", True, time.monotonic() - began, log=rel_log, note="started"
+            )
+        if proc.poll() is not None:
+            return failed("exited before it became ready; the suite's checks were not run")
+        time.sleep(0.2)
+    return failed(
+        f"not ready after {service.ready_timeout:g}s; the suite's checks were not run"
+    )
+
+
+_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _is_ready(service: Service) -> bool:
+    if service.ready_url:
+        try:
+            with _NO_PROXY.open(service.ready_url, timeout=2):
+                return True
+        except urllib.error.HTTPError:
+            return True  # the server answered, which is all "ready" means
+        except (OSError, ValueError):
+            return False
+    try:
+        with socket.create_connection(("127.0.0.1", service.ready_port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Stop a process and everything it started (it leads its own process group)."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            break
+        try:
+            proc.wait(timeout=5)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _tail(path: Path, lines: int = TAIL_LINES) -> str:
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 32_000))
+            text = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return "\n".join(text.rstrip().splitlines()[-lines:])

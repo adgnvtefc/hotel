@@ -1,0 +1,28 @@
+# hotel tests itself with hotel.
+#
+#   hotel test          fast tier: lint + unit tests
+#   hotel test --full   also the end-to-end tests, which run the real command line
+
+[hotel]
+on_fail = "block"
+max_attempts = 3
+
+[[suite]]
+name = "python-lint"
+tier = "fast"
+
+[[suite]]
+name = "unit"
+description = "hotel's internals behave: manifest loading, tier selection, change detection, reports."
+tier = "fast"
+[[suite.check]]
+name = "pytest"
+run = "{app_python} -m pytest -q tests/unit"
+
+[[suite]]
+name = "e2e"
+description = "The real `hotel` command works against throwaway apps, including starting services and hooks."
+tier = "full"
+[[suite.check]]
+name = "pytest"
+run = "{app_python} -m pytest -q tests/e2e"

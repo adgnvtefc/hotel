@@ -1,0 +1,13 @@
+# Settings shared by every test in this suite. Each test picks its own rules with --select.
+
+cache-dir = ".hotel/ruff_cache"
+
+# Kept versions of replaced tests (`hotel edit` names them NAME_old) are not linted.
+extend-exclude = ["*_old", "*_old[0-9]*"]
+
+[lint.per-file-ignores]
+# Tests compare results against literal expected values; that is what a test is.
+"**/tests/**" = ["PLR2004"]
+"**/test_*.py" = ["PLR2004"]
+"**/*_test.py" = ["PLR2004"]
+"**/conftest.py" = ["PLR2004"]

@@ -1,0 +1,8 @@
+description = "The running app answers: every URL in HOTEL_SMOKE_URLS returns a success status."
+tier = "full"
+
+# The app's hotel.toml supplies the URLs (env) and how to start the app ([suite.service]).
+[[check]]
+name = "urls"
+run = "{python} {suite_dir}/check_urls.py"
+timeout = 120

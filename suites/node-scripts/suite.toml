@@ -1,0 +1,15 @@
+description = "The app's npm scripts named lint, typecheck and test pass (each is skipped if not defined)."
+tier = "fast"
+env = { CI = "1" }  # stops test tools from entering interactive watch mode
+
+[[check]]
+name = "lint"
+run = "npm run --if-present lint"
+
+[[check]]
+name = "typecheck"
+run = "npm run --if-present typecheck"
+
+[[check]]
+name = "test"
+run = "npm run --if-present test"
