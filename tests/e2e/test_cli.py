@@ -150,6 +150,20 @@ def test_python_lint_allows_literal_numbers_in_test_files(app):
     assert done.returncode == 0, done.stdout + done.stderr
 
 
+# One function with more paths through it than the rules allow, in each language.
+_CASES = "abcdefghijklmnop"
+MANY_PATHS_PY = (
+    "def f(x):\n"
+    + "".join(f"    if x == '{c}':\n        return '{c}'\n" for c in _CASES)
+    + "    return ''\n"
+)
+MANY_PATHS_JS = (
+    "export function f(x) {\n"
+    + "".join(f"  if (x === '{c}') {{\n    return '{c}';\n  }}\n" for c in _CASES)
+    + "  return '';\n}\n"
+)
+
+
 @pytest.mark.parametrize("code, expected", [
     ("def broken(:\n    pass\n", "invalid-syntax"),
     ("import os\n", "F401"),
@@ -157,13 +171,35 @@ def test_python_lint_allows_literal_numbers_in_test_files(app):
     ("def f():\n    breakpoint()\n", "T100"),
     ("def BadName():\n    return None\n", "N802"),
     ("def f(items=[]):\n    return items\n", "B006"),
+    ('COLOURS = {"red": 1, "red": 2}\n', "F601"),
+    ('def f(name):\n    return "%s %s" % (name,)\n', "F507"),
+    ("def f(value):\n    return value == None\n", "E711"),
+    ("def f(text):\n    return eval(text)\n", "S307"),
+    ("def f(db, name):\n    return db.execute(f\"SELECT * FROM people WHERE name = '{name}'\")\n", "S608"),
+    ("def f(a, b, c, d, e, g):\n    return a, b, c, d, e, g\n", "PLR0913"),
+    (MANY_PATHS_PY, "C901"),
+    ("import os  # noqa\n", "PGH004"),
 ])
 def test_each_python_lint_rule_catches_its_own_problem(app, code, expected):
     app.write("hotel.toml", '[[suite]]\nname = "python-lint"\n')
     app.write("pkg/thing.py", code)
     done = app.hotel("test")
     assert done.returncode == 1
-    assert f"pkg/thing.py:" in done.stdout and expected in done.stdout, done.stdout
+    assert "pkg/thing.py:" in done.stdout and expected in done.stdout, done.stdout
+
+
+def test_python_lint_allows_an_except_that_only_passes(app):
+    app.write("hotel.toml", '[[suite]]\nname = "python-lint"\n')
+    app.write("pkg/thing.py", "def f(run):\n    try:\n        run()\n    except ValueError:\n        pass\n")
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_python_lint_allows_a_function_in_a_loop(app):
+    app.write("hotel.toml", '[[suite]]\nname = "python-lint"\n')
+    app.write("pkg/thing.py", "def f(rows):\n    out = []\n    for row in rows:\n        out.append(sorted(row, key=lambda c: c != row[0]))\n    return out\n")
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_python_lint_skips_kept_old_versions_of_replaced_tests(app):
@@ -209,10 +245,16 @@ def test_js_lint_allows_literal_numbers_in_test_files_and_outside_comparisons(ap
     ("export function broken( {\n", "Parsing error"),
     ('import { join } from "node:path";\n', "no-unused-vars"),
     ("export function f() {\n  return missing();\n}\n", "no-undef"),
-    ("export function f(run) {\n  try {\n    run();\n  } catch {\n  }\n}\n", "no-empty"),
+    ("export function f(ok) {\n  if (ok) {\n  }\n}\n", "no-empty"),
     ("export function f() {\n  debugger;\n}\n", "no-debugger"),
     ("export function f() {\n  const my_value = 1;\n  return my_value;\n}\n", "camelcase"),
     ("export function f(a, b) {\n  return a == b;\n}\n", "eqeqeq"),
+    ("export function f() {\n  var count = 2;\n  return count;\n}\n", "no-var"),
+    ("export function f(text) {\n  return eval(text);\n}\n", "no-eval"),
+    ("export function f(a, b, c, d, e, g) {\n  return [a, b, c, d, e, g];\n}\n", "max-params"),
+    (MANY_PATHS_JS, "complexity"),
+    ("// eslint-disable-next-line no-debugger\nexport const ready = true;\n", "Unused eslint-disable directive"),
+    ('import test from "node:test";\n\ntest.only("adds", () => {});\n', "Take .only off"),
 ])
 def test_each_js_lint_rule_catches_its_own_problem(app, code, expected):
     app.write("hotel.toml", JS_LINT)
@@ -220,6 +262,35 @@ def test_each_js_lint_rule_catches_its_own_problem(app, code, expected):
     done = app.hotel("test")
     assert done.returncode == 1
     assert "src/thing.js" in done.stdout and expected in done.stdout, done.stdout
+
+
+@needs_eslint
+def test_js_lint_allows_an_empty_catch(app):
+    app.write("hotel.toml", JS_LINT)
+    app.write("src/thing.js", "export function f(run) {\n  try {\n    run();\n  } catch {\n  }\n}\n")
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@needs_eslint
+def test_js_lint_skips_files_git_ignores(app):
+    app.write("hotel.toml", JS_LINT)
+    app.write(".gitignore", "data/\n")
+    app.write("data/scratch.js", "this is not javascript (\n")
+    assert app.git("init", "-q").returncode == 0
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@needs_eslint
+def test_js_lint_allows_a_function_in_a_loop_and_dropping_a_key(app):
+    app.write("hotel.toml", JS_LINT)
+    app.write("src/thing.js", (
+        "export function f(rows) {\n  let total = 0;\n  for (const row of rows) {\n"
+        "    total += row.filter((cell) => cell > total).length;\n  }\n  return total;\n}\n"
+        "export const withoutFrom = ({ from, ...art }) => art;\n"))
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 @needs_eslint

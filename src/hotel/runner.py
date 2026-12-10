@@ -119,7 +119,7 @@ def select_suites(app: App, names: Sequence[str], tier: str) -> list[Suite]:
     return [suite for suite in app.suites if suite.tier == "fast"]
 
 
-def run(
+def run(  # noqa: PLR0913
     root: Path,
     names: Sequence[str] = (),
     tier: str = "fast",
@@ -156,7 +156,7 @@ def run(
     return result
 
 
-def execute(
+def execute(  # noqa: PLR0913
     app: App,
     suites: Sequence[Suite],
     tier: str,
@@ -248,7 +248,7 @@ def _slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-") or "unnamed"
 
 
-def _run_check(
+def _run_check(  # noqa: PLR0913
     suite: Suite, check: Check, subs: dict[str, str], env: dict[str, str], root: Path, logs: Path
 ) -> CheckResult:
     log_path = logs / f"{_slug(suite.name)}__{_slug(check.name)}.log"

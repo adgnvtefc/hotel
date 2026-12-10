@@ -11,7 +11,7 @@ The plan is three levels, run in this order:
 | Level | What it is | Status |
 |---|---|---|
 | 1. Lint | A tool reads the code and flags unclean patterns. | `python-lint` and `js-lint` suites, below |
-| 2. Full-app tests | The app is started and used by a script. | the tools are in hotel (see "Tools that come with hotel"); the tests themselves are not built yet |
+| 2. Full-app tests | The app is started and used by a script. | the tools are in hotel (see "Tools that come with hotel"), with shared phone screen checks; each app writes its own tests |
 | 3. LLM tests | A model reads the code for consistency and readability. Reported only; never fails a run. | not built yet |
 
 ## Vocabulary
@@ -122,21 +122,32 @@ change the `select` list in that file.
 
 | Rule group | Fails when the code has | ruff rules |
 |---|---|---|
-| No broken code | syntax errors, undefined names, comparisons that can never work | `E9` `F63` `F7` `F82` |
-| No unused code | unused imports or variables, a function defined twice | `F401` `F811` `F841` `F842` |
+| No broken code | syntax errors, undefined names, comparisons that can never work, a dictionary that names the same key twice (the second quietly wins), a format string that does not match its values | `E9` `F` `PLE` |
+| No unused code | unused imports or variables, a function defined twice | part of `F`: `F401` `F811` `F841` `F842` |
 | No magic numbers | a bare number in a comparison, such as `retries > 7` (0 and 1 are allowed; test files are exempt) | `PLR2004` |
-| No swallowed errors | a bare `except:`, or an `except` that silently passes or continues | `E722` `S110` `S112` |
+| No swallowed errors | a bare `except:`. An `except` that only passes is allowed: apps use it on purpose for best-effort work | `E722` |
 | No debugger leftovers | `breakpoint()` or `pdb` calls | `T10` |
 | Consistent naming | names that break Python convention | `N` |
-| No common bugs | well-known bug patterns such as mutable default arguments | `B` |
+| No common bugs | well-known bug patterns such as mutable default arguments, `== None`, a name that hides a built-in such as `list`, a list shared by every object of a class | `B`, except `B023`; `E711`–`E714` `E721` `A001` `A002` `RUF006` `RUF012` |
+| No unsafe code | `exec()` or `eval()`, loading pickle or YAML that can run code, MD5 or SHA-1 used as a secure hash, HTTPS checks turned off, a web request with no timeout, SQL put together from strings | `S102` `S307` `S301` `S506` `S324` `S501` `S113` `S608` |
+| Not too big to explain | a function with more than 15 paths through it, or more than 5 inputs | `C901` `PLR0913` |
+| Exemptions stay honest | a `# noqa` that does not name the rule it switches off | `PGH004` |
 
 Each problem is reported as `file:line: RULE message`, so the rule code says which group
 it belongs to.
 
+The SQL rule flags any query built with an f-string or `+`, including safe ones that only
+build a list of `?` marks. It cannot tell them apart, so exempt those lines.
+
 Every app is held to the same rules: the suite uses its own `ruff.toml` and ignores the
 app's ruff settings. To exempt one line, end it with `# noqa: RULE`, which stays visible in
 the code. The magic-number rule only sees numbers used in comparisons; that is the limit
-of ruff's rule.
+of ruff's rule. Files git ignores are not checked, nor are `vendor/` and `coverage/` folders
+(the same folders JavaScript skips).
+
+Both languages allow a function made inside a loop (ruff's `B023`, ESLint's `no-loop-func`
+are off): such a function is almost always used right away, inside the same pass of the
+loop, where it cannot see a later value, so the rule mostly gave false alarms.
 
 ### `js-lint`
 
@@ -148,16 +159,20 @@ groups match the Python ones.
 | Rule group | Fails when the code has | ESLint rules |
 |---|---|---|
 | No broken code | syntax errors, undefined names, unreachable code, duplicate keys | ESLint's recommended list |
-| No unused code | unused variables, imports or function inputs (names starting with `_` are allowed) | `no-unused-vars` |
+| No unused code | unused variables, imports or function inputs (names starting with `_` are allowed, and so is a name taken out of an object only to leave it behind, as `from` in `({ from, ...rest }) => rest`) | `no-unused-vars` |
 | No magic numbers | a bare number in a comparison, such as `retries > 7` (0 and 1 are allowed; test files are exempt) | a narrowed `no-restricted-syntax` |
-| No swallowed errors | an empty `catch {}` block, or a catch that only rethrows | `no-empty` `no-useless-catch` |
+| No swallowed errors | a catch that only rethrows, or any other empty block such as `if {}`. An empty `catch {}` is allowed: apps use it on purpose for best-effort work, such as reading browser storage | `no-empty` `no-useless-catch` |
 | No debugger leftovers | `debugger` statements | `no-debugger` |
 | Consistent naming | variable and function names that are not camelCase, classes that are not capitalised | `camelcase` `new-cap` |
-| No common bugs | `==` instead of `===`, a `.map()` function that returns nothing, a function in a loop that captures the loop variable, and similar | `eqeqeq` `array-callback-return` `no-self-compare` `no-loop-func` `no-template-curly-in-string` `no-promise-executor-return` |
+| No common bugs | `==` instead of `===`, a `.map()` function that returns nothing, `var`, a `let` that never changes, throwing a string instead of an Error, and similar | `eqeqeq` `array-callback-return` `no-self-compare` `no-template-curly-in-string` `no-promise-executor-return` `no-var` `prefer-const` `no-throw-literal` `prefer-promise-reject-errors` `no-new-wrappers` `no-extend-native` `radix` `guard-for-in` `no-sequences` `no-return-assign` `no-unused-expressions` `default-param-last` |
+| No unsafe code | text run as code: `eval()`, `setTimeout("text")`, `new Function("text")`, a `javascript:` link | `no-eval` `no-implied-eval` `no-new-func` `no-script-url` |
+| Not too big to explain | a function with more than 15 paths through it or more than 5 inputs, or blocks nested more than 4 deep | `complexity` `max-params` `max-depth` |
+| Exemptions stay honest | an `eslint-disable` comment that switches nothing off, or a test left marked `.only` | `reportUnusedDisableDirectives`, a narrowed `no-restricted-properties` |
 
 Each problem is reported under its file as `line:column  error  message  rule-name`.
 
-Every app is held to the same rules: the suite ignores the app's own ESLint settings. To
+Every app is held to the same rules: the suite ignores the app's own ESLint settings. As
+with ruff, files git ignores are not checked. To
 exempt one line, put `// eslint-disable-next-line RULE` on the line above it.
 
 Limits:
@@ -165,7 +180,10 @@ Limits:
 - Only `.js`, `.mjs` and `.cjs` files are checked. TypeScript and JSX files are not.
 - ESLint's own magic-number rule flags every bare number, including `ms * 2`. The check
   here is narrowed to comparisons so that JavaScript and Python follow the same rule.
-- A `catch` block holding only a comment counts as not empty.
+- The size limits are the same numbers in both languages, but the two tools count paths
+  a little differently, and ruff has no finished rule for nesting depth, so only JavaScript
+  checks that.
+- ESLint cannot require an `eslint-disable` comment to name a rule, as ruff can for `# noqa`.
 
 ## Tools that come with hotel
 
@@ -184,6 +202,32 @@ Playwright uses the Chrome already installed on the machine, so no browser is do
 ```bash
 {python} -m pytest -q --browser-channel chrome {test_dir}
 ```
+
+### Phone screen checks
+
+`hotel.phone` checks that a screen fits a phone, for apps people use on one. It is a
+helper for Playwright tests, not a suite that runs on its own: a test opens the screens
+that should fit, so screens that are meant to scroll (a reading page, a long list) are
+simply not checked.
+
+```python
+from hotel.phone import SIZES, fit_problems, input_problems, viewport_problems
+
+for width, height in SIZES:                      # a small iPhone and a large one
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(url)
+    assert fit_problems(page, may_scroll=".chat-messages") == []
+```
+
+| Check | Reports |
+|---|---|
+| `fit_problems(page, may_scroll=None)` | The page scrolling, any part of it scrolling, and any button, link, field or heading cut off by the window's edges. `may_scroll` is a CSS selector for parts meant to scroll; they and what is inside them are skipped. |
+| `viewport_problems(page)` | Pinch-to-zoom turned off for the whole page by the viewport tag (`maximum-scale=1` or `user-scalable=no`). |
+| `input_problems(page)` | Text boxes with text under 16px, which iPhone zooms in on. |
+
+Each returns a list of plain sentences; an empty list passes. The sizes are 375×667 and
+430×932. What these can't check: the on-screen keyboard, which needs a real iPhone or
+the simulator.
 
 ## Changing tests
 

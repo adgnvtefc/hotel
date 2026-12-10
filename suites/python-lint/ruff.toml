@@ -3,26 +3,55 @@
 
 cache-dir = ".hotel/ruff_cache"
 
-# Kept versions of replaced tests (`hotel edit` names them NAME_old) are not checked.
-extend-exclude = ["*_old", "*_old[0-9]*"]
+# Kept versions of replaced tests (`hotel edit` names them NAME_old) are not checked, nor are
+# folders of other people's code or generated output (as in JavaScript), nor files git ignores.
+extend-exclude = ["*_old", "*_old[0-9]*", "vendor", "coverage"]
 
 [lint]
 select = [
-    # No broken code: syntax errors, undefined names, comparisons that can never work.
-    "E9", "F63", "F7", "F82",
+    # No broken code: syntax errors, undefined names, comparisons that can never work,
+    # a dictionary that names the same key twice (the second quietly wins), and a format
+    # string that does not match its values. `F` is every pyflakes rule and `PLE` is pylint's
+    # errors: both only flag code that is wrong, never code that is a matter of taste.
+    "E9", "F", "PLE",
     # No unused code: unused imports and variables, a function defined twice.
-    "F401", "F811", "F841", "F842",
+    # These are part of `F` above (F401, F811, F841, F842).
     # No magic numbers: a number in a comparison needs a name (0 and 1 are allowed).
     "PLR2004",
-    # No swallowed errors: no bare `except:`, no except that silently passes or continues.
-    "E722", "S110", "S112",
+    # No swallowed errors: no bare `except:`. An except that only passes or continues is
+    # allowed, as an empty catch is in JavaScript: apps use it on purpose for best-effort work.
+    "E722",
     # No debugger leftovers: breakpoint() and pdb calls.
     "T10",
     # Consistent naming: lowercase_functions, CapitalisedClasses, UPPERCASE_CONSTANTS.
     "N",
-    # No common bugs: mutable default arguments, loop variables captured by functions, etc.
+    # No common bugs: mutable default arguments, zip() of lists that may differ in length, etc.
     "B",
+    # More common bugs: `== None` and `== True`, `not x in y`, comparing types with `==`,
+    # a name that hides a built-in such as `list` or `id`, a background task nobody keeps
+    # hold of, and a list or dict shared by every object of a class.
+    "E711", "E712", "E713", "E714", "E721", "A001", "A002", "RUF006", "RUF012",
+    # No unsafe code: exec() and eval(), loading pickle or YAML that can run code, MD5 or
+    # SHA-1 used as a secure hash, HTTPS checks turned off, a web request with no timeout,
+    # and SQL put together from strings (pass values as `?` parameters instead).
+    "S102", "S307", "S301", "S506", "S324", "S501", "S113", "S608",
+    # Not too big to explain: a function with too many paths through it, or too many inputs.
+    # The limits are set below, and are the same numbers as in JavaScript.
+    "C901", "PLR0913",
+    # Exemptions stay honest: a `# noqa` has to name the rule it switches off.
+    "PGH004",
 ]
+# A function made inside a loop is allowed, as in JavaScript: it is almost always used right
+# away, inside the same pass of the loop, where it cannot see a later value.
+ignore = ["B023"]
+
+[lint.mccabe]
+# The most paths through one function: every if, loop, except and case adds one.
+max-complexity = 15
+
+[lint.pylint]
+# The most inputs one function may take.
+max-args = 5
 
 [lint.per-file-ignores]
 # Tests compare results against literal expected values; that is what a test is.
