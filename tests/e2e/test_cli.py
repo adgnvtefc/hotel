@@ -1,7 +1,9 @@
 """End-to-end: run the real `hotel` command against throwaway apps and check what it does."""
 
 import json
+import shutil
 import socket
+from pathlib import Path
 
 import pytest
 
@@ -132,13 +134,13 @@ def test_shared_python_lint_suite_passes_clean_code_and_names_what_is_wrong(app)
     app.write("good.py", "MAX_RETRIES = 7\n\n\ndef too_many(retries):\n    return retries > MAX_RETRIES\n")
     done = app.hotel("test")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "PASSED  7 checks" in done.stdout
+    assert "PASSED  1 check" in done.stdout
 
     app.write("pkg/magic.py", "def too_many(retries):\n    return retries > 7\n")
     done = app.hotel("test")
     assert done.returncode == 1
-    assert _failed_tests(done) == {"no-magic-numbers"}
-    assert "pkg/magic.py:2" in done.stdout
+    assert _failed_tests(done) == {"rules"}
+    assert "pkg/magic.py:2" in done.stdout and "PLR2004" in done.stdout
 
 
 def test_python_lint_allows_literal_numbers_in_test_files(app):
@@ -149,25 +151,97 @@ def test_python_lint_allows_literal_numbers_in_test_files(app):
 
 
 @pytest.mark.parametrize("code, expected", [
-    ("def broken(:\n    pass\n", "no-broken-code"),
-    ("import os\n", "no-unused-code"),
-    ("def f():\n    try:\n        return 1\n    except:\n        return 2\n", "no-swallowed-errors"),
-    ("def f():\n    breakpoint()\n", "no-debugger-leftovers"),
-    ("def BadName():\n    return None\n", "consistent-naming"),
-    ("def f(items=[]):\n    return items\n", "no-common-bugs"),
+    ("def broken(:\n    pass\n", "invalid-syntax"),
+    ("import os\n", "F401"),
+    ("def f():\n    try:\n        return 1\n    except:\n        return 2\n", "E722"),
+    ("def f():\n    breakpoint()\n", "T100"),
+    ("def BadName():\n    return None\n", "N802"),
+    ("def f(items=[]):\n    return items\n", "B006"),
 ])
-def test_each_python_lint_test_catches_its_own_problem(app, code, expected):
+def test_each_python_lint_rule_catches_its_own_problem(app, code, expected):
     app.write("hotel.toml", '[[suite]]\nname = "python-lint"\n')
     app.write("pkg/thing.py", code)
     done = app.hotel("test")
     assert done.returncode == 1
-    assert expected in _failed_tests(done), done.stdout
+    assert f"pkg/thing.py:" in done.stdout and expected in done.stdout, done.stdout
 
 
 def test_python_lint_skips_kept_old_versions_of_replaced_tests(app):
     app.write("hotel.toml", '[[suite]]\nname = "python-lint"\n')
     app.write("suites/flows/signup_old/test_signup.py", "import os\n")
     assert app.hotel("test").returncode == 0
+
+
+JS_LINT = '[[suite]]\nname = "js-lint"\n'
+ESLINT = Path(__file__).parents[2] / "suites" / "js-lint" / "node_modules" / "eslint"
+needs_eslint = pytest.mark.skipif(
+    not ESLINT.is_dir() or shutil.which("node") is None,
+    reason="ESLint is not installed. Run once: npm install --prefix suites/js-lint",
+)
+
+
+@needs_eslint
+def test_shared_js_lint_suite_passes_clean_code_and_names_what_is_wrong(app):
+    app.write("hotel.toml", JS_LINT)
+    app.write("good.js", "const MAX_RETRIES = 7;\n\nexport function tooMany(retries) {\n  return retries > MAX_RETRIES;\n}\n")
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "PASSED  1 check" in done.stdout
+
+    app.write("src/magic.js", "export function tooMany(retries) {\n  return retries > 7;\n}\n")
+    done = app.hotel("test")
+    assert done.returncode == 1
+    assert _failed_tests(done) == {"rules"}
+    assert "src/magic.js" in done.stdout and "Magic number in a comparison" in done.stdout
+
+
+@needs_eslint
+def test_js_lint_allows_literal_numbers_in_test_files_and_outside_comparisons(app):
+    app.write("hotel.toml", JS_LINT)
+    app.write("test/math.test.js", "export function check(sum) {\n  return sum === 4;\n}\n")
+    app.write("timing.js", "export const delays = [250, 500].map((ms) => ms * 2);\n")
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@needs_eslint
+@pytest.mark.parametrize("code, expected", [
+    ("export function broken( {\n", "Parsing error"),
+    ('import { join } from "node:path";\n', "no-unused-vars"),
+    ("export function f() {\n  return missing();\n}\n", "no-undef"),
+    ("export function f(run) {\n  try {\n    run();\n  } catch {\n  }\n}\n", "no-empty"),
+    ("export function f() {\n  debugger;\n}\n", "no-debugger"),
+    ("export function f() {\n  const my_value = 1;\n  return my_value;\n}\n", "camelcase"),
+    ("export function f(a, b) {\n  return a == b;\n}\n", "eqeqeq"),
+])
+def test_each_js_lint_rule_catches_its_own_problem(app, code, expected):
+    app.write("hotel.toml", JS_LINT)
+    app.write("src/thing.js", code)
+    done = app.hotel("test")
+    assert done.returncode == 1
+    assert "src/thing.js" in done.stdout and expected in done.stdout, done.stdout
+
+
+@needs_eslint
+def test_js_lint_skips_installed_packages_and_kept_old_versions(app):
+    app.write("hotel.toml", JS_LINT)
+    app.write("node_modules/dep/index.js", "this is not javascript (\n")
+    app.write("suites/flows/signup_old/signup.js", "this is not javascript (\n")
+    assert app.hotel("test").returncode == 0
+
+
+@needs_eslint
+def test_js_lint_passes_an_app_with_no_javascript(app):
+    app.write("hotel.toml", JS_LINT)
+    app.write("README.md", "nothing to check\n")
+    assert app.hotel("test").returncode == 0
+
+
+def test_init_detects_a_javascript_project(app):
+    app.write("package.json", '{"name": "demo"}\n')
+    done = app.hotel("init")
+    assert done.returncode == 0
+    assert "js-lint, node-scripts" in done.stdout
 
 
 def test_app_suite_can_use_scripts_kept_in_its_own_folder(app):

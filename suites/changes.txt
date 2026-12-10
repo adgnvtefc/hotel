@@ -7,3 +7,5 @@
 2026-12-09 15:42 | added  | python-lint/no-debugger-leftovers | Level 1 basic: a leftover debugger call freezes the app when it is reached.
 2026-12-09 15:42 | added  | python-lint/consistent-naming | Level 1 basic: consistent naming is the cheap part of readability.
 2026-12-09 15:42 | added  | python-lint/no-common-bugs | Level 1 basic: these patterns are bugs often enough to always flag.
+2026-12-09 17:10 | merged | python-lint/* | By hand, at the user's direction: the seven tests became one rules file (ruff.toml) with the same rules. A folder per test was more than this needs.
+2026-12-10 12:47 | added | js-lint/rules | By hand, with the user's approval: shared rules for JavaScript code (eslint.config.mjs), matching the Python rule groups.

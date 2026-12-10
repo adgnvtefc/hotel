@@ -1,13 +1,33 @@
-# Settings shared by every test in this suite. Each test picks its own rules with --select.
+# The shared rules for Python code. To add a rule, add a line to `select`.
+# Rule codes are ruff's: https://docs.astral.sh/ruff/rules/
 
 cache-dir = ".hotel/ruff_cache"
 
-# Kept versions of replaced tests (`hotel edit` names them NAME_old) are not linted.
+# Kept versions of replaced tests (`hotel edit` names them NAME_old) are not checked.
 extend-exclude = ["*_old", "*_old[0-9]*"]
+
+[lint]
+select = [
+    # No broken code: syntax errors, undefined names, comparisons that can never work.
+    "E9", "F63", "F7", "F82",
+    # No unused code: unused imports and variables, a function defined twice.
+    "F401", "F811", "F841", "F842",
+    # No magic numbers: a number in a comparison needs a name (0 and 1 are allowed).
+    "PLR2004",
+    # No swallowed errors: no bare `except:`, no except that silently passes or continues.
+    "E722", "S110", "S112",
+    # No debugger leftovers: breakpoint() and pdb calls.
+    "T10",
+    # Consistent naming: lowercase_functions, CapitalisedClasses, UPPERCASE_CONSTANTS.
+    "N",
+    # No common bugs: mutable default arguments, loop variables captured by functions, etc.
+    "B",
+]
 
 [lint.per-file-ignores]
 # Tests compare results against literal expected values; that is what a test is.
 "**/tests/**" = ["PLR2004"]
+"**/test/**" = ["PLR2004"]
 "**/test_*.py" = ["PLR2004"]
 "**/*_test.py" = ["PLR2004"]
 "**/conftest.py" = ["PLR2004"]

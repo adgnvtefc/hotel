@@ -1,0 +1,10 @@
+{
+  "name": "hotel-js-lint",
+  "private": true,
+  "description": "The JavaScript linter that hotel's js-lint suite runs. Install it once with: npm install --prefix suites/js-lint",
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0"
+  }
+}

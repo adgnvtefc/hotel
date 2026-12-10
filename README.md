@@ -10,8 +10,8 @@ The plan is three levels, run in this order:
 
 | Level | What it is | Status |
 |---|---|---|
-| 1. Lint | A tool reads the code and flags unclean patterns. | `python-lint` suite, below |
-| 2. Full-app tests | The app is started and used by a script. | not built yet |
+| 1. Lint | A tool reads the code and flags unclean patterns. | `python-lint` and `js-lint` suites, below |
+| 2. Full-app tests | The app is started and used by a script. | the tools are in hotel (see "Tools that come with hotel"); the tests themselves are not built yet |
 | 3. LLM tests | A model reads the code for consistency and readability. Reported only; never fails a run. | not built yet |
 
 ## Vocabulary
@@ -29,6 +29,7 @@ The plan is three levels, run in this order:
 
 ```bash
 uv tool install --editable /path/to/hotel
+npm install --prefix /path/to/hotel/suites/js-lint   # once, for the JavaScript linter
 ```
 
 `hotel` is then available in every folder. Because the install is editable, changes to
@@ -94,42 +95,95 @@ Python. Tests also receive `HOTEL_APP_ROOT`, `HOTEL_SUITE`, `HOTEL_SUITE_DIR`,
 A suite folder holds its tests in two ways. Both run:
 
 ```
-suites/python-lint/
+suites/signup/
   suite.toml               the suite: description, tier, optional [[check]] blocks written by hand
-  ruff.toml                any file the suite's tests share
-  no-magic-numbers/        one test = one folder
+  can-sign-up/             a test added with `hotel add` = one folder
     test.toml              description, run command, optional timeout
-  no-magic-numbers_old/    previous version kept by `hotel edit`; never runs
+    test_signup.py         any file the test needs
+  can-sign-up_old/         previous version kept by `hotel edit`; never runs
 ```
 
 ### Shared suites
 
 | Suite | Tier | What it proves |
 |---|---|---|
-| `python-lint` | fast | Level 1. The Python code is clean (seven tests, listed below). |
+| `python-lint` | fast | Level 1. The Python code follows the shared rules (one rules file, described below). |
+| `js-lint` | fast | Level 1. The JavaScript code follows the shared rules (one rules file, described below). |
 | `python-tests` | fast | The app's pytest tests pass. |
 | `node-scripts` | fast | The app's `lint`, `typecheck` and `test` npm scripts pass (each skipped if absent). |
 | `http-smoke` | full | The running app answers every URL in `HOTEL_SMOKE_URLS` with a success status. |
 
 ### `python-lint`
 
-Each test runs [ruff](https://docs.astral.sh/ruff/), which is installed with hotel, with
-one group of rules switched on:
+The suite is one check, `rules`. It runs [ruff](https://docs.astral.sh/ruff/), which is
+installed with hotel, with the rules listed in
+[`suites/python-lint/ruff.toml`](suites/python-lint/ruff.toml). To add or drop a rule,
+change the `select` list in that file.
 
-| Test | Fails when the code has | ruff rules |
+| Rule group | Fails when the code has | ruff rules |
 |---|---|---|
-| `no-broken-code` | syntax errors, undefined names, comparisons that can never work | `E9` `F63` `F7` `F82` |
-| `no-unused-code` | unused imports or variables, a function defined twice | `F401` `F811` `F841` `F842` |
-| `no-magic-numbers` | a bare number in a comparison, such as `retries > 7` (0 and 1 are allowed; test files are exempt) | `PLR2004` |
-| `no-swallowed-errors` | a bare `except:`, or an `except` that silently passes or continues | `E722` `S110` `S112` |
-| `no-debugger-leftovers` | `breakpoint()` or `pdb` calls | `T10` |
-| `consistent-naming` | names that break Python convention | `N` |
-| `no-common-bugs` | well-known bug patterns such as mutable default arguments | `B` |
+| No broken code | syntax errors, undefined names, comparisons that can never work | `E9` `F63` `F7` `F82` |
+| No unused code | unused imports or variables, a function defined twice | `F401` `F811` `F841` `F842` |
+| No magic numbers | a bare number in a comparison, such as `retries > 7` (0 and 1 are allowed; test files are exempt) | `PLR2004` |
+| No swallowed errors | a bare `except:`, or an `except` that silently passes or continues | `E722` `S110` `S112` |
+| No debugger leftovers | `breakpoint()` or `pdb` calls | `T10` |
+| Consistent naming | names that break Python convention | `N` |
+| No common bugs | well-known bug patterns such as mutable default arguments | `B` |
+
+Each problem is reported as `file:line: RULE message`, so the rule code says which group
+it belongs to.
 
 Every app is held to the same rules: the suite uses its own `ruff.toml` and ignores the
 app's ruff settings. To exempt one line, end it with `# noqa: RULE`, which stays visible in
-the code. `no-magic-numbers` only sees numbers used in comparisons; that is the limit of
-ruff's rule.
+the code. The magic-number rule only sees numbers used in comparisons; that is the limit
+of ruff's rule.
+
+### `js-lint`
+
+The same idea for JavaScript. The suite is one check, `rules`. It runs
+[ESLint](https://eslint.org/), which is installed inside `suites/js-lint/`, with the rules
+listed in [`suites/js-lint/eslint.config.mjs`](suites/js-lint/eslint.config.mjs). The
+groups match the Python ones.
+
+| Rule group | Fails when the code has | ESLint rules |
+|---|---|---|
+| No broken code | syntax errors, undefined names, unreachable code, duplicate keys | ESLint's recommended list |
+| No unused code | unused variables, imports or function inputs (names starting with `_` are allowed) | `no-unused-vars` |
+| No magic numbers | a bare number in a comparison, such as `retries > 7` (0 and 1 are allowed; test files are exempt) | a narrowed `no-restricted-syntax` |
+| No swallowed errors | an empty `catch {}` block, or a catch that only rethrows | `no-empty` `no-useless-catch` |
+| No debugger leftovers | `debugger` statements | `no-debugger` |
+| Consistent naming | variable and function names that are not camelCase, classes that are not capitalised | `camelcase` `new-cap` |
+| No common bugs | `==` instead of `===`, a `.map()` function that returns nothing, a function in a loop that captures the loop variable, and similar | `eqeqeq` `array-callback-return` `no-self-compare` `no-loop-func` `no-template-curly-in-string` `no-promise-executor-return` |
+
+Each problem is reported under its file as `line:column  error  message  rule-name`.
+
+Every app is held to the same rules: the suite ignores the app's own ESLint settings. To
+exempt one line, put `// eslint-disable-next-line RULE` on the line above it.
+
+Limits:
+
+- Only `.js`, `.mjs` and `.cjs` files are checked. TypeScript and JSX files are not.
+- ESLint's own magic-number rule flags every bare number, including `ms * 2`. The check
+  here is narrowed to comparisons so that JavaScript and Python follow the same rule.
+- A `catch` block holding only a comment counts as not empty.
+
+## Tools that come with hotel
+
+These are installed with hotel, so an app installs nothing to use them. The Python tools
+run from a test command with `{python} -m ...`.
+
+| Tool | What it is for |
+|---|---|
+| [ruff](https://docs.astral.sh/ruff/) | Checks Python code against the shared rules. |
+| [ESLint](https://eslint.org/) | Checks JavaScript code against the shared rules. Lives in `suites/js-lint/node_modules`, installed with npm. |
+| [pytest](https://docs.pytest.org/) | Runs test files. |
+| [Playwright](https://playwright.dev/python/) with `pytest-playwright` | Drives a real browser from a pytest test file: open a page, click, check what is shown. |
+
+Playwright uses the Chrome already installed on the machine, so no browser is downloaded:
+
+```bash
+{python} -m pytest -q --browser-channel chrome {test_dir}
+```
 
 ## Changing tests
 
@@ -184,6 +238,7 @@ A blocked commit can be bypassed once with `git commit --no-verify`.
 
 ```bash
 uv sync
+npm install --prefix suites/js-lint
 hotel test --full
 ```
 

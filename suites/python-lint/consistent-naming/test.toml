@@ -1,2 +1,0 @@
-description = "Names follow Python convention: lowercase_functions, CapitalisedClasses, UPPERCASE_CONSTANTS."
-run = "{python} -m ruff check --config {suite_dir}/ruff.toml --output-format concise --select N ."

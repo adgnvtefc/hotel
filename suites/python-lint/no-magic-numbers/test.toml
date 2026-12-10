@@ -1,2 +1,0 @@
-description = "Numbers used in comparisons have a name (0 and 1 are allowed; test files are exempt)."
-run = "{python} -m ruff check --config {suite_dir}/ruff.toml --output-format concise --select PLR2004 ."

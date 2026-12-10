@@ -1,2 +1,0 @@
-description = "None of the well-known Python bug patterns (mutable default arguments, loop variables captured by functions, and similar)."
-run = "{python} -m ruff check --config {suite_dir}/ruff.toml --output-format concise --select B ."

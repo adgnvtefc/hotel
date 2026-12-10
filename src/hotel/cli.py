@@ -244,6 +244,7 @@ def _detect_suites(root: Path) -> list[tuple[str, str]]:
         if has_tests:
             picks.append(("python-tests", "pytest tests found"))
     if (root / "package.json").exists():
+        picks.append(("js-lint", "package.json found"))
         picks.append(("node-scripts", "package.json found"))
     return picks
 

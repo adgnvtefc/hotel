@@ -1,0 +1,10 @@
+description = "Shared rules for JavaScript code. The rules are the list in eslint.config.mjs in this folder."
+tier = "fast"
+
+# One linter run checks every rule. ESLint is installed in this folder, so the app installs nothing.
+# Every app is held to the same list: an app's own ESLint settings are not used here.
+# To exempt one line, put `// eslint-disable-next-line RULE` on the line above it.
+# ESLint has to be installed once per copy of hotel: npm install --prefix suites/js-lint
+[[check]]
+name = "rules"
+run = "test -d {suite_dir}/node_modules/eslint || { echo 'ESLint is not installed. Run this once: npm install --prefix {suite_dir}'; exit 1; }; node {suite_dir}/node_modules/eslint/bin/eslint.js --config {suite_dir}/eslint.config.mjs --no-error-on-unmatched-pattern --no-warn-ignored ."

@@ -1,7 +1,9 @@
-description = "Level 1, lint: the Python code is clean. Each test turns on one group of ruff's rules."
+description = "Shared rules for Python code. The rules are the list in ruff.toml in this folder."
 tier = "fast"
 
-# The tests are the folders next to this file. Each runs ruff (a Python linter that ships
-# with hotel) with ruff.toml from this folder, so every app is held to the same rules.
-# An app's own ruff settings are not used here. To exempt one line, end it with
-# `# noqa: RULE` (for example `# noqa: PLR2004`), which stays visible in the code.
+# One linter run checks every rule. ruff ships with hotel, so the app installs nothing.
+# Every app is held to the same list: an app's own ruff settings are not used here.
+# To exempt one line, end it with `# noqa: RULE` (for example `# noqa: PLR2004`).
+[[check]]
+name = "rules"
+run = "{python} -m ruff check --config {suite_dir}/ruff.toml --output-format concise ."
