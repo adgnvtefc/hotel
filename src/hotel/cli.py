@@ -26,7 +26,8 @@ MANIFEST_HEADER = """\
 #   hotel test --full   run every suite, including slow end-to-end ones
 #   hotel test NAME     run one suite
 #   hotel list          show the suites and where each comes from
-#   hotel add / edit    add a test, or replace one (the old version is kept)
+#   hotel add / edit    add a test, or change one (the old version is kept)
+#   hotel helpers       add or change files every test in a suite can use
 
 [hotel]
 # What happens when a check fails in an automatic run (AI agent finishing, git commit):
@@ -66,6 +67,7 @@ tier = "{tier}"
 # Each [[check]] is one command, run from the app's root folder. Exit code 0 means pass.
 # Placeholders you can use in commands:
 #   {{suite_dir}}   this folder (for scripts and test files kept next to this file)
+#   {{helpers_dir}} this folder's helpers/, files all its tests share (`hotel helpers`)
 #   {{app}}         the app's root folder
 #   {{app_python}}  the app's own Python      {{python}}  hotel's Python
 [[check]]
@@ -125,37 +127,55 @@ def _parser() -> argparse.ArgumentParser:
     app_option(new)
     new.set_defaults(func=_cmd_new)
 
-    def test_options(p: argparse.ArgumentParser) -> None:
-        p.add_argument("name", metavar="TEST", help="the test's name")
-        p.add_argument("--suite", required=True, help="the suite the test belongs to")
-        p.add_argument("--run", required=True, metavar="COMMAND",
-                       help="the command that runs the test from the app's root folder; exit code 0 "
-                            "means pass. {test_dir} is the test's own folder, {app} the app's root")
-        p.add_argument("--description", required=True, metavar="TEXT", help="what the test proves, in one sentence")
+    def change_options(p: argparse.ArgumentParser, removes: bool) -> None:
         p.add_argument("--why", required=True, metavar="TEXT",
                        help="why this change is being made; written to the change record")
         p.add_argument("--file", action="append", default=[], metavar="PATH",
-                       help="a file the test needs, copied into the test's folder (repeatable)")
-        p.add_argument("--timeout", type=float, metavar="SECONDS", help="stop the test after this long (default 600)")
+                       help="a file to copy in, replacing any file of the same name (repeatable)")
+        if removes:
+            p.add_argument("--remove-file", action="append", default=[], metavar="NAME",
+                           help="a file to take out, by its name (repeatable)")
         app_option(p)
+
+    def test_options(p: argparse.ArgumentParser, whole: bool) -> None:
+        p.add_argument("name", metavar="TEST", help="the test's name")
+        p.add_argument("--suite", required=True, help="the suite the test belongs to")
+        p.add_argument("--run", required=whole, metavar="COMMAND",
+                       help="the command that runs the test from the app's root folder; exit code 0 "
+                            "means pass. {test_dir} is the test's own folder, {helpers_dir} the "
+                            "suite's shared helpers, {app} the app's root")
+        p.add_argument("--description", required=whole, metavar="TEXT", help="what the test proves, in one sentence")
+        p.add_argument("--timeout", type=float, metavar="SECONDS", help="stop the test after this long (default 600)")
+        change_options(p, removes=not whole)
 
     add = sub.add_parser(
         "add", help="add a new test to a suite (there is no command that removes one)",
         description="Add a new test. It goes into this app's suites/ folder, or with --shared into "
                     "hotel's shared suites for tests that are useful to any app. Recorded in changes.txt.",
     )
-    test_options(add)
+    test_options(add, whole=True)
     add.add_argument("--shared", action="store_true", help="put the test in hotel's shared suites instead of this app")
     add.add_argument("--tier", choices=TIERS, default="fast", help="tier for the suite if it has to be created")
-    add.set_defaults(func=_cmd_add)
+    add.set_defaults(func=_cmd_add, remove_file=[])
 
     edit = sub.add_parser(
-        "edit", help="replace a test with a new version; the old one is kept as TEST_old",
-        description="Replace a test. Give the whole new test, exactly as for `hotel add`. The old "
-                    "version is kept beside it as TEST_old and no longer runs. Recorded in changes.txt.",
+        "edit", help="change a test, giving only what changes; the old version is kept as TEST_old",
+        description="Change a test. Give --why and only what changes; the rest is kept. The current "
+                    "version is kept beside it as TEST_old and no longer runs. Older kept copies "
+                    "that git already holds are removed. Recorded in changes.txt.",
     )
-    test_options(edit)
+    test_options(edit, whole=False)
     edit.set_defaults(func=_cmd_edit)
+
+    helpers = sub.add_parser(
+        "helpers", help="add or change files that every test in a suite can use",
+        description="Add, replace or remove files in a suite's helpers/ folder. Tests find it at "
+                    "{helpers_dir} in their command, or in $HOTEL_HELPERS_DIR. The previous version "
+                    "is kept as helpers_old, as with `hotel edit`. Recorded in changes.txt.",
+    )
+    helpers.add_argument("--suite", required=True, help="the suite whose tests share these files")
+    change_options(helpers, removes=True)
+    helpers.set_defaults(func=_cmd_helpers)
 
     install = sub.add_parser(
         "install", help="make hotel run automatically: claude (Stop hook), git (commit/push hooks), agents (AGENTS.md)"
@@ -292,9 +312,13 @@ def _cmd_new(args: argparse.Namespace) -> int:
 
 def _new_test(args: argparse.Namespace) -> changes.NewTest:
     return changes.NewTest(
-        suite=args.suite, name=args.name, run=args.run, description=args.description,
-        why=args.why, files=[Path(f).resolve() for f in args.file], timeout=args.timeout,
+        suite=args.suite, name=args.name, why=args.why, run=args.run, description=args.description,
+        files=_files(args), remove_files=args.remove_file, timeout=args.timeout,
     )
+
+
+def _files(args: argparse.Namespace) -> list[Path]:
+    return [Path(f).resolve() for f in args.file]
 
 
 def _shown(path: Path, root: Path) -> str:
@@ -306,7 +330,7 @@ def _shown(path: Path, root: Path) -> str:
 def _cmd_add(args: argparse.Namespace) -> int:
     root = _root(args)
     done = changes.add_test(root, _new_test(args), shared=args.shared, tier=args.tier)
-    print(f"Added test {args.suite}/{args.name} in {_shown(done.test_dir, root)}")
+    print(f"Added test {args.suite}/{args.name} in {_shown(done.folder, root)}")
     if done.created_suite:
         print(f"Created suite {args.suite} ({args.tier} tier) to hold it.")
     if done.listed_in_manifest:
@@ -318,10 +342,26 @@ def _cmd_add(args: argparse.Namespace) -> int:
 def _cmd_edit(args: argparse.Namespace) -> int:
     root = _root(args)
     done = changes.edit_test(root, _new_test(args))
-    print(f"Replaced test {args.suite}/{args.name} in {_shown(done.test_dir, root)}")
-    print(f"Old version kept in {_shown(done.kept_old, root)} (it no longer runs).")
-    print(f"Recorded in {_shown(done.record, root)}")
+    print(f"Changed test {args.suite}/{args.name} in {_shown(done.folder, root)}")
+    _print_kept(done, root)
     return EXIT_PASS
+
+
+def _cmd_helpers(args: argparse.Namespace) -> int:
+    root = _root(args)
+    done = changes.update_helpers(root, args.suite, args.why, _files(args), args.remove_file)
+    verb = "Added" if done.action == "added" else "Changed"
+    print(f"{verb} the helpers of suite {args.suite} in {_shown(done.folder, root)}")
+    _print_kept(done, root)
+    return EXIT_PASS
+
+
+def _print_kept(done: changes.Change, root: Path) -> None:
+    if done.kept_old is not None:
+        print(f"Old version kept in {_shown(done.kept_old, root)} (it no longer runs).")
+    if done.cleared:
+        print(f"Removed older kept copies that git already holds: {', '.join(done.cleared)}")
+    print(f"Recorded in {_shown(done.record, root)}")
 
 
 def _cmd_install(args: argparse.Namespace) -> int:

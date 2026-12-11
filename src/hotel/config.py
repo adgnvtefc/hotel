@@ -11,6 +11,7 @@ from pathlib import Path
 MANIFEST = "hotel.toml"
 SUITE_FILE = "suite.toml"
 TEST_FILE = "test.toml"
+HELPERS_DIR = "helpers"  # files every test in a suite can use; never a test itself
 LOCAL_SUITES_DIR = "suites"
 PACKAGED_SUITES_DIR = "_suites"
 TIERS = ("fast", "full")
@@ -95,11 +96,12 @@ def load_tests(suite_dir: Path) -> list[Check]:
     """The tests kept as folders inside a suite: one `<test>/test.toml` each, in name order.
 
     Folders ending in `_old` are previous versions kept by `hotel edit`; they never run.
+    Neither does the `helpers` folder, which holds files the tests share.
     """
     tests = []
     for child in sorted(suite_dir.iterdir()):
         path = child / TEST_FILE
-        if is_old_name(child.name) or not path.is_file():
+        if is_old_name(child.name) or child.name == HELPERS_DIR or not path.is_file():
             continue
         raw = _read_toml(path)
         check = _parse_check({**raw, "name": child.name}, str(path))

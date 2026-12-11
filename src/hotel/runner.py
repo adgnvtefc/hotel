@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from . import state
-from .config import App, Check, ConfigError, Service, Suite, load_app
+from .config import HELPERS_DIR, App, Check, ConfigError, Service, Suite, load_app
 
 TAIL_LINES = 40
 
@@ -220,6 +220,7 @@ def _placeholders(root: Path, suite: Suite) -> dict[str, str]:
     return {
         "{app}": shlex.quote(str(root)),
         "{suite_dir}": shlex.quote(str(suite.dir or root)),
+        "{helpers_dir}": shlex.quote(str((suite.dir or root) / HELPERS_DIR)),
         "{python}": shlex.quote(sys.executable),
         "{app_python}": app_python(root),
     }
@@ -238,6 +239,7 @@ def _environment(root: Path, suite: Suite, tier: str) -> dict[str, str]:
         HOTEL_APP_ROOT=str(root),
         HOTEL_SUITE=suite.name,
         HOTEL_SUITE_DIR=str(suite.dir or root),
+        HOTEL_HELPERS_DIR=str((suite.dir or root) / HELPERS_DIR),
         HOTEL_TIER=tier,
     )
     env.update(suite.env)

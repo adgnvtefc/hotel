@@ -88,9 +88,10 @@ ready_url = "http://localhost:3000/"
 ```
 
 Placeholders in commands: `{app}` the app root, `{suite_dir}` the suite's folder,
-`{test_dir}` the test's own folder, `{app_python}` the app's own Python, `{python}` hotel's
-Python. Tests also receive `HOTEL_APP_ROOT`, `HOTEL_SUITE`, `HOTEL_SUITE_DIR`,
-`HOTEL_TEST_DIR` and `HOTEL_TIER` as environment variables.
+`{test_dir}` the test's own folder, `{helpers_dir}` the suite's shared helpers folder,
+`{app_python}` the app's own Python, `{python}` hotel's Python. Tests also receive
+`HOTEL_APP_ROOT`, `HOTEL_SUITE`, `HOTEL_SUITE_DIR`, `HOTEL_TEST_DIR`, `HOTEL_HELPERS_DIR`
+and `HOTEL_TIER` as environment variables.
 
 A suite folder holds its tests in two ways. Both run:
 
@@ -101,6 +102,8 @@ suites/signup/
     test.toml              description, run command, optional timeout
     test_signup.py         any file the test needs
   can-sign-up_old/         previous version kept by `hotel edit`; never runs
+  helpers/                 files every test in the suite can use (`hotel helpers`); never runs
+    fake_server.py
 ```
 
 ### Shared suites
@@ -231,27 +234,39 @@ the simulator.
 
 ## Changing tests
 
-Tests are added and replaced through two commands, so that every change is on record.
+Tests are added and changed through three commands, so that every change is on record.
 This is the only way an AI agent is meant to change tests.
 
 ```bash
 hotel add can-sign-up --suite signup \
-  --run "{app_python} -m pytest -q {test_dir}" \
+  --run "PYTHONPATH={helpers_dir} {app_python} -m pytest -q {test_dir}" \
   --file scratch/test_signup.py \
   --description "A new visitor can create an account." \
   --why "Sign-up was added in this change."
 
-hotel edit can-sign-up --suite signup ...   # same options; give the whole new test
+hotel edit can-sign-up --suite signup \
+  --file scratch/test_signup.py --why "Fix the expected welcome text."
+
+hotel helpers --suite signup --file scratch/fake_server.py \
+  --why "The sign-up and log-in tests both need a fake server."
 ```
 
 - `add` creates `suites/<suite>/<test>/` in the app, copies in any `--file`, and lists the
   suite in `hotel.toml` if it is new. With `--shared` the test goes into hotel's own
   `suites/` folder instead, for tests general enough to be useful to any app.
-- `edit` replaces a test and keeps the old version beside it as `<test>_old` (then
-  `_old2`, `_old3`, ...). Old versions never run.
+- `edit` changes a test. Give `--why` and only what changes: `--run`, `--description`,
+  `--timeout`, `--file` (adds a file or replaces one of the same name) or `--remove-file NAME`.
+  Everything else is kept. The old version is kept beside it as `<test>_old` and never runs.
+- `helpers` adds, replaces or removes files in `suites/<suite>/helpers/`, for files several
+  tests share, such as a fake server. A test's command finds the folder at `{helpers_dir}`.
+  The old version is kept as `helpers_old`, as with `edit`.
+- Kept copies do not pile up. When git already holds a kept copy, exactly as it is, the next
+  `edit` or `helpers` change to the same test removes it, since git history keeps it. A copy
+  git does not hold yet stays, so no version is lost before it is committed. Outside a git
+  repository, copies are never removed.
 - There is no command that removes a test.
-- Every add and edit appends one line to `changes.txt` in the suites folder it touched:
-  when, what, which test, and the reason given with `--why`.
+- Every change appends one line to `changes.txt` in the suites folder it touched: when, what,
+  which test, the reason given with `--why`, and which copies were kept or removed.
 
 Shared tests need hotel installed linked to this folder (the `--editable` install above).
 They take effect on this machine immediately; push this repo to share them further.

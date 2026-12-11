@@ -478,6 +478,100 @@ def test_edit_replaces_a_test_and_keeps_every_old_version(app):
     assert last.endswith("edited | rules/has-readme | Second rewrite. | old version kept as has-readme_old2")
 
 
+def test_edit_keeps_whatever_it_is_not_given(app):
+    app.write("hotel.toml", PASSING)
+    script = app.write("scratch/check.py", "print('first script')\n")
+    data = app.write("scratch/data.txt", "kept\n")
+    _add(app, run="{python} {test_dir}/check.py", more=["--file", str(script), "--file", str(data), "--timeout", "30"])
+    test_dir = app.root / "suites/rules/has-readme"
+
+    script.write_text("print('second script')\n")
+    done = app.hotel("edit", "has-readme", "--suite", "rules", "--file", str(script), "--why", "Fix the script.")
+    assert done.returncode == 0, done.stdout + done.stderr
+    settings = (test_dir / "test.toml").read_text()
+    assert 'run = "{python} {test_dir}/check.py"' in settings and "The app has a README." in settings
+    assert "timeout = 30" in settings
+    assert (test_dir / "data.txt").read_text() == "kept\n"
+    assert "second script" in (test_dir / "check.py").read_text()
+    assert "first script" in (app.root / "suites/rules/has-readme_old/check.py").read_text()
+
+    done = app.hotel("edit", "has-readme", "--suite", "rules", "--remove-file", "data.txt",
+                     "--description", "Runs the script.", "--why", "The data is not needed.")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert sorted(p.name for p in test_dir.iterdir()) == ["check.py", "test.toml"]
+    assert 'description = "Runs the script."' in (test_dir / "test.toml").read_text()
+    assert app.hotel("test").returncode == 0
+
+
+def test_edit_refuses_when_there_is_nothing_to_change_or_to_remove(app):
+    app.write("hotel.toml", PASSING)
+    _add(app)
+    nothing = app.hotel("edit", "has-readme", "--suite", "rules", "--why", "w")
+    assert nothing.returncode == 2 and "nothing to change" in nothing.stderr
+    for name in ("missing.txt", "test.toml", "../hotel.toml"):
+        done = app.hotel("edit", "has-readme", "--suite", "rules", "--remove-file", name, "--why", "w")
+        assert done.returncode == 2 and "has no file of that name" in done.stderr, name
+    assert (app.root / "hotel.toml").is_file()
+    assert not (app.root / "suites/rules/has-readme_old").exists()
+    assert len((app.root / "suites/changes.txt").read_text().splitlines()) == 4  # header + the add
+
+
+def test_helpers_are_shared_by_a_suites_tests_and_changed_only_by_command(app):
+    app.write("hotel.toml", PASSING)
+    helper = app.write("scratch/fake.py", "ANSWER = 42\n")
+    uses_helper = 'PYTHONPATH={helpers_dir} {python} -c "import fake, sys; sys.exit(fake.ANSWER != 42)"'
+    _add(app, name="first", run=uses_helper)
+    _add(app, name="second", run='test "$HOTEL_HELPERS_DIR" = {helpers_dir} && test -f {helpers_dir}/fake.py')
+    assert app.hotel("test").returncode == 1  # no helpers yet
+
+    done = app.hotel("helpers", "--suite", "rules", "--file", str(helper), "--why", "Both tests use the fake.")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Added the helpers of suite rules in suites/rules/helpers" in done.stdout
+    passing = app.hotel("test")
+    assert passing.returncode == 0, passing.stdout
+    assert "✓ first" in passing.stdout and "✓ second" in passing.stdout and "helpers" not in passing.stdout
+
+    helper.write_text("ANSWER = 7\n")
+    done = app.hotel("helpers", "--suite", "rules", "--file", str(helper), "--why", "Try another answer.")
+    assert "Old version kept in suites/rules/helpers_old" in done.stdout
+    assert "✗ first" in app.hotel("test").stdout
+    record = (app.root / "suites/changes.txt").read_text().splitlines()
+    assert record[-2].split(" | ")[1:] == ["added ", "rules/helpers", "Both tests use the fake."]
+    assert record[-1].endswith("edited | rules/helpers | Try another answer. | old version kept as helpers_old")
+
+    reserved = _add(app, name="helpers")
+    assert reserved.returncode == 2 and "reserved" in reserved.stderr
+    no_suite = app.hotel("helpers", "--suite", "nope", "--file", str(helper), "--why", "w")
+    assert no_suite.returncode == 2 and "no suite named" in no_suite.stderr
+
+
+def test_old_copies_are_removed_once_git_holds_them(app):
+    app.write("hotel.toml", PASSING)
+    assert app.git("init", "-q").returncode == 0
+    _add(app, run="echo version-one")
+    rules = app.root / "suites/rules"
+
+    def edit(version):
+        done = app.hotel("edit", "has-readme", "--suite", "rules", "--run", f"echo {version}", "--why", version)
+        assert done.returncode == 0, done.stdout + done.stderr
+        return done
+
+    edit("version-two")
+    edit("version-three")  # nothing committed yet, so both copies stay
+    assert {p.name for p in rules.iterdir()} >= {"has-readme_old", "has-readme_old2"}
+
+    app.git("add", "-A")
+    assert app.git("commit", "-q", "-m", "tests").returncode == 0
+    done = edit("version-four")
+    assert "Removed older kept copies that git already holds: has-readme_old, has-readme_old2" in done.stdout
+    assert sorted(p.name for p in rules.iterdir()) == ["has-readme", "has-readme_old", "suite.toml"]
+    assert "version-three" in (rules / "has-readme_old/test.toml").read_text()
+    last = (app.root / "suites/changes.txt").read_text().splitlines()[-1]
+    assert last.endswith(
+        "removed earlier copies has-readme_old, has-readme_old2 (git holds them); old version kept as has-readme_old"
+    )
+
+
 def test_edit_only_replaces_tests_that_exist_as_folders(app):
     app.write("hotel.toml", PASSING + '\n[[suite]]\nname = "rules"\n')
     app.write("suites/rules/suite.toml", '[[check]]\nname = "by-hand"\nrun = "true"\n')
