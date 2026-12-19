@@ -266,6 +266,7 @@ def _detect_suites(root: Path) -> list[tuple[str, str]]:
     if (root / "package.json").exists():
         picks.append(("js-lint", "package.json found"))
         picks.append(("node-scripts", "package.json found"))
+    picks.append(("secrets", "every app"))
     return picks
 
 
@@ -282,10 +283,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     path.write_text(body)
 
     print(f"Created {MANIFEST} in {root}")
-    if picks:
-        print("Suites added: " + ", ".join(name for name, _ in picks))
-    else:
-        print("No known project type detected, so no suites were added yet.")
+    print("Suites added: " + ", ".join(name for name, _ in picks))
     print(
         "\nNext steps:\n"
         "  hotel test                      run the suites now\n"

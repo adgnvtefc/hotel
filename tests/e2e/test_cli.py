@@ -143,6 +143,55 @@ def test_shared_python_lint_suite_passes_clean_code_and_names_what_is_wrong(app)
     assert "pkg/magic.py:2" in done.stdout and "PLR2004" in done.stdout
 
 
+# Put together from pieces, so this file holds no phone number or key itself.
+A_PHONE = "+1415" + "2671234"
+A_KEY = "AKIA" + "Q7" * 8
+
+
+def test_shared_secrets_suite_says_where_something_private_is_and_never_what_it_is(app):
+    app.write("hotel.toml", '[[suite]]\nname = "secrets"\n')
+    app.write("notify.py", 'TO = "+15550001111"  # 555: made up\n')
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+    app.write("notify.py", f'# who gets the text\nTO = "{A_PHONE}"\n')
+    done = app.hotel("test")
+    assert done.returncode == 1
+    assert _failed_tests(done) == {"scan"}
+    assert "notify.py:2: phone" in done.stdout and A_PHONE not in done.stdout
+
+    app.write("notify.py", f'TO = "{A_PHONE}"  # not-a-secret: the office line, on the website\n')
+    assert app.hotel("test").returncode == 0
+
+
+def test_secrets_suite_finds_a_key_that_was_committed_and_removed_until_it_is_pushed(app, tmp_path):
+    app.write("hotel.toml", '[[suite]]\nname = "secrets"\n')
+    app.git("init", "-q", "-b", "main")
+    app.write("config.py", f'KEY = "{A_KEY}"\n')
+    app.git("add", "-A")
+    app.git("commit", "-q", "-m", "add config")
+    app.write("config.py", 'import os\n\nKEY = os.environ["KEY"]\n')
+    app.git("add", "-A")
+    app.git("commit", "-q", "-m", "read the key from the environment")
+    done = app.hotel("test")
+    assert done.returncode == 1  # gone from the file, but the commit that added it would be pushed
+    assert "config.py: key, added in commit" in done.stdout and A_KEY not in done.stdout
+
+    remote = tmp_path / "remote.git"
+    app.git("init", "-q", "--bare", str(remote))
+    app.git("remote", "add", "origin", str(remote))
+    app.git("push", "-q", "origin", "main")
+    assert app.hotel("test").returncode == 0  # already pushed: this check is about what a push would add
+
+
+def test_secrets_suite_skips_the_paths_an_app_names(app):
+    app.write("downloads/AUTHORS", "Dana <dana" + "@" + "mailbox.org>\n")
+    app.write("hotel.toml", '[[suite]]\nname = "secrets"\n')
+    assert app.hotel("test").returncode == 1
+    app.write("hotel.toml", '[[suite]]\nname = "secrets"\nenv = { HOTEL_SECRETS_SKIP = "downloads" }\n')
+    assert app.hotel("test").returncode == 0
+
+
 def test_python_lint_allows_literal_numbers_in_test_files(app):
     app.write("hotel.toml", '[[suite]]\nname = "python-lint"\n')
     app.write("tests/test_math.py", "def test_sum():\n    assert 2 + 2 == 4\n")
@@ -312,7 +361,7 @@ def test_init_detects_a_javascript_project(app):
     app.write("package.json", '{"name": "demo"}\n')
     done = app.hotel("init")
     assert done.returncode == 0
-    assert "js-lint, node-scripts" in done.stdout
+    assert "js-lint, node-scripts, secrets" in done.stdout
 
 
 def test_app_suite_can_use_scripts_kept_in_its_own_folder(app):
@@ -399,7 +448,7 @@ def test_init_detects_a_python_project(app):
     app.write("tests/test_ok.py", "def test_ok():\n    assert True\n")
     done = app.hotel("init")
     assert done.returncode == 0
-    assert "python-lint, python-tests" in done.stdout
+    assert "python-lint, python-tests, secrets" in done.stdout
     listing = app.hotel("list")
     assert "python-lint" in listing.stdout and "http-smoke" in listing.stdout
     assert app.hotel("init").returncode == 2  # refuses to overwrite

@@ -26,3 +26,7 @@ tier = "full"
 [[suite.check]]
 name = "pytest"
 run = "{app_python} -m pytest -q tests/e2e"
+
+[[suite]]
+name = "secrets"
+tier = "fast"

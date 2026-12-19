@@ -112,6 +112,7 @@ suites/signup/
 |---|---|---|
 | `python-lint` | fast | Level 1. The Python code follows the shared rules (one rules file, described below). |
 | `js-lint` | fast | Level 1. The JavaScript code follows the shared rules (one rules file, described below). |
+| `secrets` | fast | Nothing private is in the repo: no key, phone number, email address or home-folder path (described below). `hotel init` adds it to every app. |
 | `python-tests` | fast | The app's pytest tests pass. |
 | `node-scripts` | fast | The app's `lint`, `typecheck` and `test` npm scripts pass (each skipped if absent). |
 | `http-smoke` | full | The running app answers every URL in `HOTEL_SMOKE_URLS` with a success status. |
@@ -187,6 +188,52 @@ Limits:
   a little differently, and ruff has no finished rule for nesting depth, so only JavaScript
   checks that.
 - ESLint cannot require an `eslint-disable` comment to name a rule, as ruff can for `# noqa`.
+
+### `secrets`
+
+The suite is one test, `scan` ([`suites/secrets/scan/check.py`](suites/secrets/scan/check.py)).
+It reads every file git does not ignore, and every line added by a commit that is on no
+remote yet: a key that was committed and then removed is still pushed with the history.
+
+| Kind | Fails when it finds |
+|---|---|
+| `key` | A key in a published format (AWS, GitHub, Slack, Google, `sk-...`, a private key block, a `Bearer` token), or one long literal given to a name that says it is a key, token, secret or password, as in `API_KEY = "9f8e…"`. |
+| `phone` | A phone number: `+` and 10 to 15 digits, or a US number written with separators. Ten bare digits are not flagged; they could be anything. |
+| `email` | An email address. |
+| `home path` | A path into someone's home folder, which names the account: `/Users/<name>/`. |
+
+It prints where, never what: `notify.py:2: phone`. For a commit: `config.py: key, added in
+commit 3f2a91c and gone from the file since`.
+
+A value is not reported when it says it is made up, so write examples and test data that way:
+
+- a phone number with 555 as its area code or exchange: `+15550001111`
+- an address at `example.com` (or `.example`, `.test`), or a `noreply` address
+- a key whose text has `test`, `fake`, `example`, `dummy` or `sample` in it
+- a home folder of `you`, `me`, `name` or `user`; or write `~` or a placeholder instead
+
+Anything else that is meant to be there (a contact address on a public page) is exempted by
+writing `not-a-secret` on its line, which stays visible in the file.
+
+Not read: files git ignores, files over 1 MB, files that are not text, lock files, and the
+folders `vendor/`, `node_modules/` and `coverage/`. An app that keeps someone else's files
+in its repo names those paths, separated by spaces:
+
+```toml
+[[suite]]
+name = "secrets"
+env = { HOTEL_SECRETS_SKIP = "data/downloads assets/original.pixil" }
+```
+
+Limits:
+
+- The patterns are our own, with no outside tool: the key formats are the published ones,
+  and a key in a format not listed is only found when its name says what it is. An
+  established scanner (gitleaks, detect-secrets) knows many more formats; neither is installed.
+- A person's name is not found. Nothing can tell a name from a word.
+- A commit that is already on a remote is not read. This check is about what a push would add.
+- A key found in a commit can't be exempted with a comment. Take it out of the history
+  before pushing, and treat the key as leaked if the repo was ever shared.
 
 ## Tools that come with hotel
 

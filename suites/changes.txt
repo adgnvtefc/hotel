@@ -11,3 +11,4 @@
 2026-12-10 12:47 | added | js-lint/rules | By hand, with the user's approval: shared rules for JavaScript code (eslint.config.mjs), matching the Python rule groups.
 2026-12-10 17:17 | edited | python-lint/rules | By hand, with the user's approval: added three rule groups (no unsafe code, not too big to explain, exemptions stay honest) and widened no broken code and no common bugs, after measuring each rule against the apps.
 2026-12-10 17:17 | edited | js-lint/rules | By hand, with the user's approval: the same three groups and more common-bug rules for JavaScript, matching the Python groups.
+2026-12-18 19:53 | added  | secrets/scan | At the user's direction: before each push of orchestra this was a search retyped by hand. As a shared test it runs for every app.
