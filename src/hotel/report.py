@@ -53,7 +53,7 @@ class Printer:
     def summary(self, result: RunResult) -> None:
         self._line()
         self._line(summary_line(result, self._paint))
-        for line in change_lines(result):
+        for line in before_lines(result) + change_lines(result):
             self._line(line)
 
 
@@ -68,6 +68,21 @@ def summary_line(result: RunResult, paint=lambda text, code: text) -> str:
     return paint(
         f"FAILED  {len(result.failed)} of {total} checks failed in {result.duration:.1f}s", _RED
     )
+
+
+def before_lines(result: RunResult) -> list[str]:
+    """For a failed run with something to compare with: how each failed check did before this
+    change, then how many of the failures are new."""
+    told = [(suite.name, check) for suite in result.suites for check in suite.checks if check.before]
+    if not told:
+        return []
+    lines = [f"  {suite} › {check.name}: {check.before}" for suite, check in told]
+    new = sum(1 for _, check in told if check.new)
+    unsure = sum(1 for _, check in told if check.new is None)
+    count = f"{new} failure{' is' if new == 1 else 's are'} new in this change"
+    if unsure:
+        count += f", and {unsure} could not be told"
+    return [*lines, count]
 
 
 def change_lines(result: RunResult) -> list[str]:
@@ -94,6 +109,8 @@ def failures(result: RunResult) -> str:
                 detail.append(f"exit {check.exit_code}")
             if check.note:
                 detail.append(check.note)
+            if check.before:
+                detail.append(check.before)
             head = f"✗ {suite.name} › {check.name}"
             if detail:
                 head += f"  ({'; '.join(detail)})"

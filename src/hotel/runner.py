@@ -32,6 +32,8 @@ class CheckResult:
     log: str | None = None  # path relative to the app root
     tail: str = ""
     note: str = ""
+    before: str = ""  # for a failure: how the same check did before this change (see compare)
+    new: bool | None = None  # True: this change broke it. False: it already failed. None: not known.
 
 
 @dataclass
@@ -94,6 +96,8 @@ class RunResult:
                             "exit_code": check.exit_code,
                             "duration": round(check.duration, 3),
                             "note": check.note,
+                            "before": check.before,
+                            "new": check.new,
                             "log": check.log,
                             "tail": "" if check.ok else check.tail,
                         }
@@ -150,6 +154,8 @@ def run(  # noqa: PLR0913
     result.since = base.find(root)
     if result.since is not None:
         result.size = base.size(root, result.since)
+        if not result.ok:
+            compare(app, suites, result, tier)
 
     if whole_tier:
         saved = state.load(root)
@@ -213,6 +219,77 @@ def execute(  # noqa: PLR0913
 
     result.duration = time.monotonic() - began
     return result
+
+
+def compare(app: App, suites: Sequence[Suite], result: RunResult, tier: str) -> None:
+    """For each failed check, say whether it was already failing before this change.
+
+    The check as it was at the base commit is run on the app as it was at that commit, in a
+    temporary copy. A check that passes there was broken by this change. One that fails there
+    was failing already, and the two outputs are compared so that "already failing" is not
+    said of a check that now fails for a different reason. A result at a commit is remembered,
+    so the copy is only made when a failed check has not been run at this commit before.
+    """
+    since = result.since
+    assert since is not None
+    services = {suite.name for suite in suites if suite.service}
+    failed = [
+        (outcome.name, check) for outcome in result.suites for check in outcome.checks
+        if not check.ok and check.name != "service"
+    ]
+    known = base.remembered(app.root, since)
+    missing = [(s, c) for s, c in failed if f"{s}/{c.name}" not in known and s not in services]
+    if missing:
+        with base.checkout(app.root, since) as copy:
+            for suite_name, check in missing:
+                found = _run_before(copy, suite_name, check.name, tier, app.root)
+                if isinstance(found, str):
+                    check.before = found
+                else:
+                    known[f"{suite_name}/{check.name}"] = found
+        base.remember(app.root, since, known)
+    for suite_name, check in failed:
+        was = known.get(f"{suite_name}/{check.name}")
+        if suite_name in services:
+            check.before = "not compared: this suite starts a service"
+        elif was is None:
+            continue  # _run_before already said why there is nothing to compare with
+        elif was["ok"]:
+            check.before, check.new = f"new: it passes on {since.name}", True
+        elif was["tail"] == _comparable(check.tail, app.root):
+            check.before, check.new = f"was already failing on {since.name}, with the same output", False
+        else:
+            check.before = (
+                f"also fails on {since.name}, but with different output: compare "
+                f"{check.log} with {was['log']}"
+            )
+
+
+def _run_before(copy: Path | None, suite_name: str, check_name: str, tier: str, root: Path) -> dict | str:
+    """Run one check in the copy of the app at the base commit. Returns what to remember,
+    or a sentence saying why it could not be compared."""
+    if copy is None:
+        return "not compared: the earlier version of the app could not be checked out"
+    try:
+        suite = next((s for s in load_app(copy).suites if s.name == suite_name), None)
+    except ConfigError:
+        suite = None
+    check = next((c for c in suite.checks if c.name == check_name), None) if suite else None
+    if suite is None or check is None:
+        return "new check: it did not exist before this change"
+    logs = state.logs_dir(root) / "before"
+    logs.mkdir(exist_ok=True)
+    was = _run_check(suite, check, _placeholders(copy, suite), _environment(copy, suite, tier), copy, logs)
+    log = os.path.relpath(logs / f"{_slug(suite.name)}__{_slug(check.name)}.log", root)
+    return {"ok": was.ok, "tail": _comparable(_tail(root / log), copy), "log": log}
+
+
+def _comparable(tail: str, root: Path) -> str:
+    """A check's last lines with what differs from run to run taken out: the folder it ran
+    in, and how long things took."""
+    for folder in sorted({str(root), str(root.resolve())}, key=len, reverse=True):  # /private/var before /var
+        tail = tail.replace(folder, ".")
+    return re.sub(r"\b\d+(\.\d+)?\s?(ms|s|sec|seconds?)\b", "N s", tail)
 
 
 def app_python(root: Path) -> str:
