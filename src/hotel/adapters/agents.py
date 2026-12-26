@@ -35,6 +35,14 @@ This project uses `hotel` to run its test suites. `hotel.toml` lists them.
 - {failing}
 - Before a commit or pull request, and after changes that affect how the app behaves end to end, run `hotel test --full`.
 - `hotel list` shows the suites and their tests, `hotel test NAME` runs one suite, and `--json` gives machine-readable results.
+- When a run fails, hotel says for each failed check whether the failure is new. "new: it passes on main" means your change broke it. "was already failing on main" means it failed before you started: it is still a failure, so say in your final message that it was failing before your change, and do not describe the work as passing.
+- `hotel.toml` may list `live_ports`: the app's real, running services. A test may not connect to one, and a check whose test does fails even if the test passed. Give the test a stand-in. Do not take a port off the list to get a pass.
+- A test that needs the real thing (a real model, a real service) goes in a suite in the `live` tier. Only `hotel test --live` runs those. When the answer can vary from run to run, as a model's does, add the test with `--times N` (and `--need M` if not every run has to pass). When you check something by hand against the real thing and the result matters, add it as a live test: a script you delete proves nothing later.
+
+### Before calling the work done
+
+- hotel ends a run with how big the change is. When it says "large change", or when the work changes more than one project, have a reviewer that did not write the code read the whole change before it is merged, and fix what it finds. Passing tests do not replace this.
+- When a README or a design makes a promise ("the location is removed", "nothing is saved in the log"), there must be a test whose input would break the promise and which checks that it did not. A test that only shows the feature running is not that test.
 
 ### Changing tests
 
