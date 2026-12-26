@@ -216,6 +216,16 @@ class TestTree:
     def test_outside_a_repository_there_is_no_id(self, app):
         assert base.tree(app.root) is None
 
+    def test_a_split_list_of_staged_files_leaves_nothing_more_in_the_repository(self, app):
+        repo(app)
+        app.git("update-index", "--split-index")
+        before = sorted(path.name for path in (app.root / ".git").iterdir())
+        clean = base.tree(app.root)
+        for change in ("two\n", "three\n"):
+            app.write("notes.txt", change)
+            assert base.tree(app.root) != clean
+        assert sorted(path.name for path in (app.root / ".git").iterdir()) == before
+
     def test_too_many_bytes_of_new_files_and_there_is_no_id(self, app, monkeypatch):
         repo(app)
         app.write("new.bin", "x" * 5000)

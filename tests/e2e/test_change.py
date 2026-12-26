@@ -390,6 +390,7 @@ def test_a_service_the_suite_started_is_caught_reaching_a_live_port(app, free_po
 
 @pytest.mark.parametrize("command", [
     "PYTHONPATH=lib python3 probe.py", "env -u PYTHONPATH python3 probe.py", "unset PYTHONPATH; python3 probe.py",
+    "unset -v PYTHONPATH; python3 probe.py", "env -i PATH=/usr/bin:/bin python3 probe.py",
 ])
 def test_a_command_that_would_switch_the_guard_off_is_not_run(app, free_port, command):
     app.write("hotel.toml", f"""
@@ -404,7 +405,41 @@ def test_a_command_that_would_switch_the_guard_off_is_not_run(app, free_port, co
     app.write("probe.py", "print('the probe ran')\n")
     done = app.hotel("test")
     assert done.returncode == 1 and "the probe ran" not in done.stdout
-    assert "not run: the command sets PYTHONPATH itself, which switches off the live_ports guard" in done.stdout
+    assert "not run: the command sets or clears PYTHONPATH itself, which switches off the live_ports guard" in done.stdout
+
+
+@pytest.mark.parametrize("command", ["PYTHONPATH=lib:$PYTHONPATH python3 probe.py", "echo PYTHONPATH=${PYTHONPATH}; python3 probe.py"])
+def test_a_command_that_adds_to_the_path_keeps_the_guard_and_is_run(app, free_port, command):
+    app.write("hotel.toml", f"""
+        [hotel]
+        live_ports = [{free_port}]
+        [[suite]]
+        name = "unit"
+        [[suite.check]]
+        name = "probe"
+        run = "{command}"
+    """)
+    app.write("probe.py", PROBE.format(port=free_port))
+    done = app.hotel("test")
+    assert f"a test reached for a live service: port {free_port} from probe.py:4" in done.stdout   # it ran, guarded
+
+
+def test_a_service_whose_start_command_would_switch_the_guard_off_is_not_started(app, free_port):
+    app.write("hotel.toml", f"""
+        [hotel]
+        live_ports = [8001]
+        [[suite]]
+        name = "smoke"
+        [suite.service]
+        start = "PYTHONPATH=lib python3 -m http.server {free_port} --bind 127.0.0.1"
+        ready_port = {free_port}
+        [[suite.check]]
+        name = "fetch"
+        run = "echo the tests ran"
+    """)
+    done = app.hotel("test")
+    assert done.returncode == 1 and "the tests ran" not in done.stdout
+    assert "✗ service" in done.stdout and "sets or clears PYTHONPATH itself" in done.stdout
 
 
 def test_the_same_command_is_fine_in_an_app_that_lists_no_live_ports(app):
@@ -615,7 +650,7 @@ def test_with_several_runs_the_failed_runs_own_output_is_shown(app, tmp_path):
     app.write("hotel.toml", check(script).replace("run = ", "times = 2\n    run = "))
     done = app.hotel("test", env={"COUNTER": str(tmp_path / "count")})
     assert done.returncode == 1 and "| the real reason" in done.stdout
-    assert "passing line 60" not in done.stdout
+    assert "passing line 60" not in done.stdout and "| --- run 2 of 2 ---" not in done.stdout
 
 
 def test_not_known_names_the_commit_because_main_may_have_moved_on(app):

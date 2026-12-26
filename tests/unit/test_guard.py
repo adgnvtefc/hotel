@@ -238,7 +238,9 @@ def test_a_startup_file_the_apps_python_already_had_still_runs(tmp_path, live):
     assert live.reached == 0
 
 
-@pytest.mark.parametrize("host", ["localhost.", "１２７.0.0.1", "127。0。0。1", "ｌｏｃａｌｈｏｓｔ"])
+@pytest.mark.parametrize("host", [
+    "localhost.", "１２７.0.0.1", "127。0。0。1", "ｌｏｃａｌｈｏｓｔ", "local\u00adhost", "127.0.0.\u200b1", bytearray(b"127.0.0.1"),
+])
 def test_spellings_only_a_name_lookup_would_tidy_count_too(tmp_path, host):
     done, reached = run(tmp_path, f"""
         import sitecustomize
@@ -264,3 +266,32 @@ def test_two_copies_of_the_guard_on_the_path_do_not_run_each_other_in_circles(tm
     done = subprocess.run([sys.executable, "probe.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
     assert done.stderr == "" and done.stdout.strip() == "True True"   # no error at start-up; theirs (a package) ran
     assert (tmp_path / "inner.reached").read_text() == (tmp_path / "outer.reached").read_text() == "port %d from probe.py:3\n" % live.port
+
+
+def test_a_port_given_as_something_that_counts_as_a_number_is_still_the_port(tmp_path, live):
+    done, reached = run(tmp_path, f"""
+        import socket
+        class Port:
+            def __index__(self):
+                return {live.port}
+        print(socket.socket().connect_ex(("127.0.0.1", Port())) != 0)
+    """, [live.port])
+    assert done.stdout.strip() == "True", done.stderr
+    assert reached and live.reached == 0
+
+
+def test_a_startup_folder_that_imports_its_own_files_still_works(tmp_path, live):
+    (tmp_path / "theirs" / "sitecustomize").mkdir(parents=True)
+    (tmp_path / "theirs" / "sitecustomize" / "helper.py").write_text("import builtins\nbuiltins.HELPER_RAN = True\n")
+    (tmp_path / "theirs" / "sitecustomize" / "__init__.py").write_text("from . import helper\n")
+    (tmp_path / "probe.py").write_text(textwrap.dedent(f"""
+        import builtins, socket
+        print(getattr(builtins, "HELPER_RAN", False), socket.socket().connect_ex(("127.0.0.1", {live.port})) != 0)
+    """))
+    for python in (sys.executable, "/usr/bin/python3"):
+        env = {
+            "PATH": os.environ["PATH"], "HOTEL_LIVE_PORTS": str(live.port), "HOTEL_APP_ROOT": str(tmp_path),
+            "PYTHONPATH": os.pathsep.join([str(GUARD_DIR), str(tmp_path / "theirs")]),
+        }
+        done = subprocess.run([python, "probe.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+        assert (done.stdout.strip(), done.stderr) == ("True True", ""), python

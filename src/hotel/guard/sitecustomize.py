@@ -17,6 +17,8 @@ however the address is spelled.
 Plain old Python on purpose: an app may run its tests on a much older Python than hotel's.
 """
 import errno
+import importlib.util
+import operator
 import os
 import socket
 import sys
@@ -25,7 +27,6 @@ import unicodedata
 
 PORTS = frozenset(int(p) for p in os.environ.get("HOTEL_LIVE_PORTS", "").split(",") if p.strip().isdigit())
 LOGS = [path for path in os.environ.get("HOTEL_GUARD_LOG", "").split(os.pathsep) if path]  # a run inside a run: both are told
-OTHER_DOTS = ("\u3002", "\uff0e", "\uff61")  # characters a name lookup reads as "."
 APP = os.environ.get("HOTEL_APP_ROOT")
 ME = os.path.realpath(__file__)
 HOST_AND_PORT = 2
@@ -36,12 +37,14 @@ V6_HERE = (b"\0" * 16, b"\0" * 15 + b"\x01")  # "::" (any address of this machin
 
 def _this_machine(host):
     """Whether a host, as given to connect(), is this machine under one of its own names."""
-    if isinstance(host, bytes):
-        host = host.decode("ascii", "replace")
-    host = unicodedata.normalize("NFKC", str(host)).lower().split("%")[0]  # full-width "１２７" reads as "127"
-    for dot in OTHER_DOTS:
-        host = host.replace(dot, ".")
-    host = host.rstrip(".")  # "localhost." is localhost
+    if isinstance(host, (bytes, bytearray)):
+        host = bytes(host).decode("ascii", "replace")
+    host = str(host).split("%")[0]
+    try:
+        host = host.encode("idna").decode("ascii")  # as a lookup reads it: full-width "１２７", other dots, hidden characters
+    except UnicodeError:
+        host = unicodedata.normalize("NFKC", host)
+    host = host.lower().rstrip(".")  # "localhost." is localhost
     if host in ("", "localhost") or host.endswith(".localhost"):
         return True
     try:
@@ -63,8 +66,11 @@ def _live_port(sock, address):
     """The port, if this is a TCP connection to one of the app's live services on this machine."""
     if sock.type != socket.SOCK_STREAM or not isinstance(address, tuple) or len(address) < HOST_AND_PORT:
         return None  # not TCP, or a Unix socket's path, which has no port
-    host, port = address[0], address[1]
-    return port if port in PORTS and _this_machine(host) else None
+    try:
+        port = operator.index(address[1])  # anything connect() itself would take as a number
+    except TypeError:
+        return None
+    return port if port in PORTS and _this_machine(address[0]) else None
 
 
 def _caller():
@@ -110,18 +116,22 @@ def _connect_ex(self, address):
 
 def _run_the_next_one():
     """Python loads one module named sitecustomize. If the app's Python has its own, this
-    one is in front of it, so run that one too. A second copy of this guard further along
-    the path (hotel run from inside a hotel run) is stepped over, not run in circles."""
+    one is in front of it, so load that one too, in this one's place and as Python would
+    have (a folder of that name included). A second copy of this guard further along the
+    path (hotel run from inside a hotel run) is stepped over, not run in circles."""
     done = sys.__dict__.setdefault("_hotel_guard_ran", set())
     done.add(os.path.dirname(os.path.abspath(__file__)))
     for folder in sys.path:
         folder = os.path.abspath(folder or os.getcwd())
-        for other in (os.path.join(folder, "sitecustomize.py"), os.path.join(folder, "sitecustomize", "__init__.py")):
+        package = os.path.join(folder, "sitecustomize")
+        for other, parts in ((os.path.join(folder, "sitecustomize.py"), None), (os.path.join(package, "__init__.py"), [package])):
             if folder in done or not os.path.isfile(other):
                 continue
             done.add(folder)
-            with open(other, encoding="utf-8") as source:
-                exec(compile(source.read(), other, "exec"), {"__name__": "sitecustomize", "__file__": other})  # noqa: S102
+            spec = importlib.util.spec_from_file_location("sitecustomize", other, submodule_search_locations=parts)
+            theirs = importlib.util.module_from_spec(spec)
+            sys.modules["sitecustomize"] = theirs
+            spec.loader.exec_module(theirs)
             return
 
 

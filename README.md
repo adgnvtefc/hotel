@@ -200,13 +200,18 @@ connection as "the service is down" and carries on, so the test alone would neve
   that is not in the list. If its port is in the list, the suite's tests are **not run**:
   nothing could then stop them from reaching the real app, whenever it happens to be up.
   The started copy is guarded too, and the suite fails if it reaches for a live port.
-- **A command that sets `PYTHONPATH` itself** (`PYTHONPATH=src pytest`) would switch the
-  guard off, so in an app with `live_ports` it is not run. Put it in the suite's or the
-  check's `env`, where hotel adds to it.
+- **A command that sets or clears `PYTHONPATH` itself** (`PYTHONPATH=src pytest`,
+  `env -i …`) would switch the guard off, so in an app with `live_ports` it is not run, and
+  a service started that way is not started. Put it in the suite's or the check's `env`,
+  where hotel adds to it, or add to it yourself (`PYTHONPATH=src:$PYTHONPATH`).
 - **Suites in the live tier are not guarded.**
-- **Not covered:** a test not written in Python, a command such as `curl`, a Python started
-  with `-I`, `-E` or `-S`, and a service reached by this machine's network name or its
-  address on the network (not one of the names above).
+- **Not covered.** The guard is a safety net for honest mistakes, not a wall:
+  - a test not written in Python, or a command such as `curl`;
+  - a script or Makefile the command runs that sets `PYTHONPATH` itself (hotel only reads
+    the command in `hotel.toml`), and a Python started with `-I`, `-E` or `-S`;
+  - a Python package that connects with its own C code instead of Python's sockets
+    (some database drivers do);
+  - a service reached by this machine's network name or its address on the network.
 
 ### The live tier, and tests run several times
 

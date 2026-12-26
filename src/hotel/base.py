@@ -167,12 +167,13 @@ def tree(root: Path) -> str | None:
             **os.environ, "GIT_INDEX_FILE": str(copy), "GIT_OBJECT_DIRECTORY": str(scratch),
             "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.pathsep.join(filter(None, [str((root / objects).resolve()), also])),
         }
-        if _git(Path(top), "add", "--all", env=env) is None:
+        whole = ("-c", "core.splitIndex=false")  # a split list of staged files would leave its shared half in .git
+        if _git(Path(top), *whole, "add", "--all", env=env) is None:
             return None
-        listed = _git(Path(top), "ls-files", "-s", "-v", env=env)
+        listed = _git(Path(top), *whole, "ls-files", "-s", "-v", env=env)
         if listed is None or any(_not_looked_into(line) for line in listed.splitlines()):
             return None
-        return _git(Path(top), "write-tree", env=env)
+        return _git(Path(top), *whole, "write-tree", env=env)
 
 
 def _not_looked_into(line: str) -> bool:

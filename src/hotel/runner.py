@@ -24,7 +24,15 @@ from .config import HELPERS_DIR, App, Check, ConfigError, Service, Suite, load_a
 TAIL_LINES = 40
 SERVICE = "service"  # the name of the result that says how a suite's service started: not a check of the app
 REUSED = "already running, reused"  # the service was not started by hotel: it may not be this folder's code
-SETS_ITS_OWN_PATH = re.compile(r"\bPYTHONPATH=|\bunset\s+PYTHONPATH\b|-u\s*PYTHONPATH\b")
+# A command that replaces or drops PYTHONPATH, which is how the guard gets into each Python.
+# `PYTHONPATH=lib:$PYTHONPATH` adds to it, and is fine.
+SETS_ITS_OWN_PATH = re.compile(
+    r"\bPYTHONPATH=(?![^\s;&|]*\$\{?PYTHONPATH)|\bunset\s+(-v\s+)?PYTHONPATH\b|-u\s*PYTHONPATH\b|\benv\s+(-\S+\s+)*-i\b"
+)
+DROPS_THE_GUARD = (
+    "not run: the command sets or clears PYTHONPATH itself, which switches off the live_ports guard. "
+    "Set it in `env` instead, or add to it (PYTHONPATH=lib:$PYTHONPATH)"
+)
 GUARD_DIR = Path(__file__).resolve().parent / "guard"  # holds the module every check's Python loads
 
 
@@ -218,11 +226,16 @@ def execute(  # noqa: PLR0913
         service_proc = None
         try:
             if suite.service:
+                refused = None
                 if service_port(suite) in ports:
-                    record(CheckResult(SERVICE, False, 0.0, note=(
+                    refused = (
                         f"port {service_port(suite)} is one of this app's live ports, so these tests could "
                         "reach the real, running app. They were not run: give the suite's copy a port of its own"
-                    )))
+                    )
+                elif ports and SETS_ITS_OWN_PATH.search(suite.service.start):
+                    refused = DROPS_THE_GUARD
+                if refused:
+                    record(CheckResult(SERVICE, False, 0.0, note=refused))
                     stop = fail_fast
                     continue
                 service_env = _guard({**env, **suite.service.env}, ports, service_reached)
@@ -385,11 +398,11 @@ def _run_check(  # noqa: PLR0913
     env = _guard({**env, "HOTEL_TEST_DIR": test_dir, **check.env}, list(ports), reached_path)
     command = _expand(check.run, subs)
     if ports and SETS_ITS_OWN_PATH.search(command):
-        note = "not run: the command sets PYTHONPATH itself, which switches off the live_ports guard. Set it in the suite's or the check's `env` instead"
-        log_path.write_text(f"hotel: {note}.\n")
-        return CheckResult(check.name, False, 0.0, log=os.path.relpath(log_path, root), tail=_tail(log_path), note=note)
+        log_path.write_text(f"hotel: {DROPS_THE_GUARD}.\n")
+        return CheckResult(check.name, False, 0.0, log=os.path.relpath(log_path, root), tail=_tail(log_path), note=DROPS_THE_GUARD)
     codes: list[int | None] = []  # each run's exit code; None for a run that ran out of time
-    starts: list[int] = []        # where each run's output begins in the log
+    starts: list[int] = []        # where each run's output begins in the log,
+    ends: list[int] = []          # and where it ends
     with log_path.open("wb") as log:
         for turn in range(1, check.times + 1):
             if check.times > 1:
@@ -397,11 +410,11 @@ def _run_check(  # noqa: PLR0913
                 log.flush()
             starts.append(log.tell())
             codes.append(_run_once(command, root, env, log, check.timeout))
-        starts.append(log.tell())
+            ends.append(log.tell())
     failed = [turn for turn, code in enumerate(codes) if code not in check.ok_exit_codes]
     passed, timed_out = len(codes) - len(failed), None in codes
     code = codes[failed[-1]] if failed else codes[-1]   # what is shown: the last run that failed, if any did
-    shown = (starts[failed[-1]], starts[failed[-1] + 1]) if failed else (0, starts[-1])
+    shown = (starts[failed[-1]], ends[failed[-1]]) if failed else (0, ends[-1])
     notes = [f"timed out after {check.timeout:g}s"] if timed_out else []
     if check.times > 1:
         notes.append(f"{passed} of {check.times} runs passed" + (f", {check.need} needed" if check.need < check.times else ""))
