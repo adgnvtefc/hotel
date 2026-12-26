@@ -23,7 +23,8 @@ MANIFEST_HEADER = """\
 # hotel.toml lists the test suites this application runs.
 #
 #   hotel test          run the fast tier (what runs every time edits are finished)
-#   hotel test --full   run every suite, including slow end-to-end ones
+#   hotel test --full   also run the slow end-to-end suites
+#   hotel test --live   run only the suites that need the real thing (a real model, a real service)
 #   hotel test NAME     run one suite
 #   hotel list          show the suites and where each comes from
 #   hotel add / edit    add a test, or change one (the old version is kept)
@@ -36,6 +37,9 @@ MANIFEST_HEADER = """\
 on_fail = "block"
 # In "block" mode, how many times in a row an AI agent is sent back before it may stop anyway.
 max_attempts = 3
+# The ports of this app's real, running services on this machine. A test that connects to one
+# fails its check: tests use stand-ins. Suites in the live tier are the exception.
+# live_ports = [8000]
 """
 
 MANIFEST_FOOTER = """
@@ -106,7 +110,10 @@ def _parser() -> argparse.ArgumentParser:
 
     test = sub.add_parser("test", help="run suites; exits 0 if everything passes, 1 if not")
     test.add_argument("suites", nargs="*", metavar="SUITE", help="run only these suites, whatever their tier")
-    test.add_argument("--full", action="store_true", help="run every suite, not only the fast tier")
+    which = test.add_mutually_exclusive_group()
+    which.add_argument("--full", action="store_true", help="run the fast and full tiers, not only the fast one")
+    which.add_argument("--live", action="store_true",
+                       help="run only the live tier: suites that need the real thing, such as a real model")
     test.add_argument("--json", action="store_true", help="print machine-readable results")
     test.add_argument("--if-changed", action="store_true", help="skip if nothing changed since the last passing run")
     test.add_argument("--fail-fast", action="store_true", help="stop at the first failing check")
@@ -146,6 +153,9 @@ def _parser() -> argparse.ArgumentParser:
                             "suite's shared helpers, {app} the app's root")
         p.add_argument("--description", required=whole, metavar="TEXT", help="what the test proves, in one sentence")
         p.add_argument("--timeout", type=float, metavar="SECONDS", help="stop the test after this long (default 600)")
+        p.add_argument("--times", type=int, metavar="N", help="run the command N times (default 1)")
+        p.add_argument("--need", type=int, metavar="N",
+                       help="how many of those runs must pass (default: all of them)")
         change_options(p, removes=not whole)
 
     add = sub.add_parser(
@@ -208,7 +218,7 @@ def _root(args: argparse.Namespace) -> Path:
 
 def _cmd_test(args: argparse.Namespace) -> int:
     root = _root(args)
-    tier = "full" if args.full else "fast"
+    tier = "live" if args.live else "full" if args.full else "fast"
     common = dict(names=args.suites, tier=tier, if_changed=args.if_changed, fail_fast=args.fail_fast)
     if args.json:
         result = run(root, **common)
@@ -312,6 +322,7 @@ def _new_test(args: argparse.Namespace) -> changes.NewTest:
     return changes.NewTest(
         suite=args.suite, name=args.name, why=args.why, run=args.run, description=args.description,
         files=_files(args), remove_files=args.remove_file, timeout=args.timeout,
+        times=args.times, need=args.need,
     )
 
 

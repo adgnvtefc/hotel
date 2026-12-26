@@ -116,7 +116,8 @@ OnCheck = Callable[[Suite, CheckResult], None]
 
 
 def select_suites(app: App, names: Sequence[str], tier: str) -> list[Suite]:
-    """Named suites run whatever their tier; otherwise `fast` runs fast suites and `full` runs all."""
+    """Named suites run whatever their tier. Otherwise `fast` runs the fast suites, `full` the
+    fast and full ones, and `live` only the live ones: those never run unless asked for."""
     if names:
         by_name = {suite.name: suite for suite in app.suites}
         missing = [name for name in names if name not in by_name]
@@ -126,9 +127,8 @@ def select_suites(app: App, names: Sequence[str], tier: str) -> list[Suite]:
                 f"no suite named {', '.join(missing)} in this app's hotel.toml (it lists: {listed})."
             )
         return [by_name[name] for name in names]
-    if tier == "full":
-        return list(app.suites)
-    return [suite for suite in app.suites if suite.tier == "fast"]
+    wanted = {"fast": ("fast",), "full": ("fast", "full"), "live": ("live",)}[tier]
+    return [suite for suite in app.suites if suite.tier in wanted]
 
 
 def run(  # noqa: PLR0913
@@ -343,7 +343,10 @@ def _environment(app: App, suite: Suite, tier: str) -> dict[str, str]:
 
 def guarded_ports(app: App, suite: Suite) -> list[int]:
     """The live ports this suite's tests may not connect to: all the app lists, except the
-    port of a service the suite itself starts and tests."""
+    port of a service the suite itself starts and tests. A live-tier suite is there to use
+    the real thing, so nothing is kept from it."""
+    if suite.tier == "live":
+        return []
     own = None
     if suite.service is not None:
         own = suite.service.ready_port or urllib.parse.urlsplit(suite.service.ready_url or "").port
@@ -361,24 +364,23 @@ def _run_check(  # noqa: PLR0913
     reached_path = log_path.with_suffix(".reached")  # where the guard writes each live port a test reached for
     reached_path.unlink(missing_ok=True)
     began = time.monotonic()
-    timed_out = False
     test_dir = str(check.dir or suite.dir or root)
     subs = {**subs, "{test_dir}": shlex.quote(test_dir)}
     env = {**env, "HOTEL_TEST_DIR": test_dir, "HOTEL_GUARD_LOG": str(reached_path), **check.env}
+    codes: list[int | None] = []  # each run's exit code; None for a run that ran out of time
     with log_path.open("wb") as log:
-        proc = subprocess.Popen(
-            _expand(check.run, subs), shell=True, cwd=root, env=env,
-            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        try:
-            code: int | None = proc.wait(timeout=check.timeout)
-        except subprocess.TimeoutExpired:
-            timed_out, code = True, None
-        finally:
-            if proc.poll() is None:
-                _kill_group(proc)
-    note = f"timed out after {check.timeout:g}s" if timed_out else ""
+        for turn in range(1, check.times + 1):
+            if check.times > 1:
+                log.write(f"--- run {turn} of {check.times} ---\n".encode())
+                log.flush()
+            codes.append(_run_once(_expand(check.run, subs), root, env, log, check.timeout))
+    failed = [code for code in codes if code not in check.ok_exit_codes]
+    passed, timed_out = len(codes) - len(failed), None in codes
+    code = failed[-1] if failed else codes[-1]   # what is shown: the last run that failed, if any did
+    notes = [f"timed out after {check.timeout:g}s"] if timed_out else []
+    if check.times > 1:
+        notes.append(f"{passed} of {check.times} runs passed" + (f", {check.need} needed" if check.need < check.times else ""))
+    note = "; ".join(notes)
     reached = _reached(reached_path)
     if reached:
         note = "; ".join(filter(None, [note, "a test reached for a live service: " + ", ".join(reached)]))
@@ -387,7 +389,7 @@ def _run_check(  # noqa: PLR0913
                 "\nhotel: a test reached for a live service, which hotel.toml's live_ports forbids. "
                 "Point it at a stand-in.\n" + "".join(f"  {line}\n" for line in reached)
             )
-    ok = not timed_out and code in check.ok_exit_codes and not reached
+    ok = passed >= check.need and not reached
     return CheckResult(
         name=check.name,
         ok=ok,
@@ -397,6 +399,22 @@ def _run_check(  # noqa: PLR0913
         tail="" if ok else _tail(log_path),
         note=note,
     )
+
+
+def _run_once(command: str, root: Path, env: dict[str, str], log, timeout: float) -> int | None:
+    """Run a check's command once. Returns its exit code, or None if it ran out of time."""
+    proc = subprocess.Popen(
+        command, shell=True, cwd=root, env=env,
+        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        if proc.poll() is None:
+            _kill_group(proc)
 
 
 def _reached(path: Path) -> list[str]:
