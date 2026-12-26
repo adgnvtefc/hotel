@@ -173,3 +173,66 @@ def test_it_works_on_the_macs_own_older_python(tmp_path, live):
     """, [live.port], python=OLD_PYTHON)
     assert "refused on" in done.stdout, done.stderr
     assert reached == [f"port {live.port} from probe.py:4"] and live.reached == 0
+
+
+@pytest.mark.parametrize("host", ["127.1", "0", "127.0.0.2", "LOCALHOST", "app.localhost"])
+def test_other_spellings_of_this_machine_count_even_without_a_lookup(tmp_path, live, host):
+    # socket.connect() given a host as text does no lookup that would tidy it first
+    done, reached = run(tmp_path, f"""
+        import socket
+        try:
+            socket.socket().connect(("{host}", {live.port}))
+        except OSError as error:
+            print("refused" if "hotel:" in str(error) else f"other: {{error}}")
+    """, [live.port])
+    assert done.stdout.strip() == "refused", done.stdout + done.stderr
+    assert reached and live.reached == 0
+
+
+@pytest.mark.parametrize("host", ["::1", "0:0:0:0:0:0:0:1", "::", "::ffff:127.0.0.1"])
+def test_the_ipv6_spellings_count_too(tmp_path, host):
+    done, reached = run(tmp_path, f"""
+        import socket
+        try:
+            socket.socket(socket.AF_INET6).connect(("{host}", 8001))
+        except OSError as error:
+            print("refused" if "hotel:" in str(error) else f"other: {{error}}")
+    """, [8001])
+    assert done.stdout.strip() == "refused", done.stdout + done.stderr
+    assert reached == ["port 8001 from probe.py:4"]
+
+
+def test_an_address_somewhere_else_is_not_this_machine(tmp_path):
+    done, reached = run(tmp_path, """
+        import sitecustomize
+        print([sitecustomize._this_machine(host) for host in ("192.168.1.20", "10.0.0.1", "example.com", "2001:db8::1")])
+    """, [8001])
+    assert done.stdout.strip() == "[False, False, False, False]", done.stderr
+    assert reached == []
+
+
+def test_only_the_kind_of_connection_services_answer_on_is_refused(tmp_path, live):
+    done, reached = run(tmp_path, f"""
+        import socket
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.connect(("127.0.0.1", {live.port}))     # UDP: sets where to send, reaches nothing
+        print("left alone")
+    """, [live.port])
+    assert done.stdout.strip() == "left alone", done.stderr
+    assert reached == []
+
+
+def test_a_startup_file_the_apps_python_already_had_still_runs(tmp_path, live):
+    (tmp_path / "theirs").mkdir()
+    (tmp_path / "theirs" / "sitecustomize.py").write_text("import builtins\nbuiltins.THEIRS_RAN = True\n")
+    (tmp_path / "probe.py").write_text(textwrap.dedent(f"""
+        import builtins, socket
+        print(getattr(builtins, "THEIRS_RAN", False), socket.socket().connect_ex(("127.0.0.1", {live.port})) != 0)
+    """))
+    env = {
+        "PATH": os.environ["PATH"], "PYTHONPATH": os.pathsep.join([str(GUARD_DIR), str(tmp_path / "theirs")]),
+        "HOTEL_LIVE_PORTS": str(live.port), "HOTEL_APP_ROOT": str(tmp_path),
+    }
+    done = subprocess.run([sys.executable, "probe.py"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert done.stdout.strip() == "True True", done.stderr   # theirs ran, and the guard still refused
+    assert live.reached == 0

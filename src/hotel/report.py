@@ -53,7 +53,7 @@ class Printer:
     def summary(self, result: RunResult) -> None:
         self._line()
         self._line(summary_line(result, self._paint))
-        for line in before_lines(result) + change_lines(result):
+        for line in closing_lines(result):
             self._line(line)
 
 
@@ -68,6 +68,12 @@ def summary_line(result: RunResult, paint=lambda text, code: text) -> str:
     return paint(
         f"FAILED  {len(result.failed)} of {total} checks failed in {result.duration:.1f}s", _RED
     )
+
+
+def closing_lines(result: RunResult) -> list[str]:
+    """What follows the pass-or-fail line, wherever a run is reported: which failures are
+    new, and how big the change is."""
+    return before_lines(result) + change_lines(result)
 
 
 def before_lines(result: RunResult) -> list[str]:

@@ -1,5 +1,9 @@
 """What a change is compared with, how big it is, and the app as it was at that commit."""
 
+import os
+
+import pytest
+
 from hotel import base
 
 ONE_CHECK = """
@@ -69,6 +73,34 @@ class TestFind:
         assert (found.commit, found.name) == (first, "origin/main")
 
 
+    def test_on_main_a_leftover_master_branch_is_not_where_the_work_started(self, app):
+        repo(app)
+        app.git("branch", "master")                 # the old name, kept after a rename, now behind
+        app.write("notes.txt", "more\n")
+        app.git("commit", "-q", "-am", "second")
+        second = app.git("rev-parse", "HEAD").stdout.strip()
+        assert base.find(app.root) is None
+        app.write("notes.txt", "edited\n")
+        found = base.find(app.root)
+        assert (found.commit, found.name) == (second, "the last commit")
+
+    def test_a_branch_is_compared_with_the_start_it_left_most_recently(self, app, tmp_path):
+        repo(app)
+        app.git("init", "-q", "--bare", str(tmp_path / "remote.git"))
+        app.git("remote", "add", "origin", str(tmp_path / "remote.git"))
+        app.git("push", "-q", "-u", "origin", "main")
+        app.write("notes.txt", "someone else's work\n")
+        app.git("commit", "-q", "-am", "theirs")
+        app.git("push", "-q", "origin", "main")
+        theirs = app.git("rev-parse", "HEAD").stdout.strip()
+        app.git("checkout", "-q", "-b", "work")
+        app.git("branch", "-f", "main", "HEAD~1")    # this machine's main is behind the remote's
+        app.write("notes.txt", "mine\n")
+        app.git("commit", "-q", "-am", "mine")
+        found = base.find(app.root)
+        assert (found.commit, found.name) == (theirs, "origin/main")   # their commit is not counted as mine
+
+
 class TestSize:
     def test_counts_changed_lines_new_files_and_files_that_are_not_text(self, app):
         first = repo(app)
@@ -99,50 +131,121 @@ class TestSize:
         app.write("long.txt", "x\n" * (base.LARGE + 1))
         assert base.size(app.root, base.Base(first, "main")).large
 
+    def test_a_last_line_with_no_line_break_counts_and_a_link_adds_nothing(self, app, tmp_path):
+        first = repo(app)
+        (app.root / "short.txt").write_text("one line, no line break")
+        (tmp_path / "big.txt").write_text("x\n" * 5000)
+        os.symlink(tmp_path / "big.txt", app.root / "link.txt")
+        found = base.size(app.root, base.Base(first, "main"))
+        assert (found.files, found.added) == (2, 1)
+
     def test_outside_a_repository_there_is_no_size(self, app):
         assert base.size(app.root, base.Base("abc", "main")) is None
 
 
-class TestCheckout:
-    def test_gives_the_app_as_it_was_and_cleans_up(self, app):
+class TestTree:
+    """git's id for the code as it stands: what results are filed under."""
+
+    def test_a_clean_folder_has_its_commits_own_id(self, app):
         first = repo(app)
+        assert base.tree(app.root) == base.tree_of(app.root, base.Base(first, "main"))
+
+    def test_any_change_or_new_file_gives_another_id_and_undoing_it_gives_the_first_back(self, app):
+        first = repo(app)
+        clean = base.tree(app.root)
         app.write("notes.txt", "changed\n")
-        app.write("untracked.txt", "x\n")
-        with base.checkout(app.root, base.Base(first, "main")) as copy:
-            assert copy.name == app.root.name
-            assert (copy / "notes.txt").read_text() == "one\ntwo\n"
-            assert not (copy / "untracked.txt").exists()
-        assert not copy.exists()
-        assert app.git("worktree", "list").stdout.count("\n") == 1   # only the app's own folder
-        assert (app.root / "notes.txt").read_text() == "changed\n"   # the real folder is untouched
+        changed = base.tree(app.root)
+        app.write("notes.txt", "one\ntwo\n")
+        app.write("new.txt", "x\n")
+        added = base.tree(app.root)
+        (app.root / "new.txt").unlink()
+        assert len({clean, changed, added}) == 3   # three states, three ids
+        assert base.tree(app.root) == clean == base.tree_of(app.root, base.Base(first, "main"))
 
-    def test_an_app_in_a_subfolder_of_its_repository_gets_the_same_subfolder(self, app):
-        app.write("server/notes.txt", "one\n")
-        first = repo(app)
-        with base.checkout(app.root / "server", base.Base(first, "main")) as copy:
-            assert (copy / "notes.txt").read_text() == "one\n"
-
-    def test_a_commit_that_does_not_exist_gives_nothing(self, app):
+    def test_files_git_ignores_do_not_change_the_id(self, app):
+        app.write(".gitignore", "build/\n")
         repo(app)
-        with base.checkout(app.root, base.Base("0" * 40, "main")) as copy:
-            assert copy is None
+        clean = base.tree(app.root)
+        app.write("build/output.txt", "x\n")
+        assert base.tree(app.root) == clean
 
-    def test_outside_a_repository_gives_nothing(self, app):
-        with base.checkout(app.root, base.Base("0" * 40, "main")) as copy:
-            assert copy is None
+    def test_work_that_was_tested_and_then_committed_keeps_its_id(self, app):
+        repo(app)
+        app.write("notes.txt", "changed\n")
+        app.write("new.txt", "x\n")
+        before = base.tree(app.root)
+        app.git("add", "-A")
+        app.git("commit", "-q", "-m", "second")
+        head = app.git("rev-parse", "HEAD").stdout.strip()
+        assert before == base.tree_of(app.root, base.Base(head, "main"))
+
+    def test_working_it_out_changes_nothing_in_the_folder_or_in_what_is_staged(self, app):
+        repo(app)
+        app.write("notes.txt", "staged\n")
+        app.git("add", "notes.txt")
+        app.write("notes.txt", "staged\nand not staged\n")
+        app.write("new.txt", "x\n")
+        before = (app.git("status", "--porcelain").stdout, app.git("diff", "--cached").stdout, app.git("diff").stdout)
+        assert base.tree(app.root)
+        assert (app.git("status", "--porcelain").stdout, app.git("diff", "--cached").stdout, app.git("diff").stdout) == before
+
+    def test_a_linked_worktree_and_a_repository_with_no_commit_both_work(self, app, tmp_path):
+        app.git("init", "-q", "-b", "main")
+        app.write("notes.txt", "one\n")
+        assert base.tree(app.root)                      # nothing committed or staged yet
+        app.git("add", "-A")
+        app.git("commit", "-q", "-m", "first")
+        app.git("worktree", "add", "-q", "-b", "work", str(tmp_path / "linked"))
+        assert base.tree(tmp_path / "linked") == base.tree(app.root)
+
+    def test_outside_a_repository_there_is_no_id(self, app):
+        assert base.tree(app.root) is None
 
 
-class TestRemembered:
-    def test_results_are_kept_for_the_same_commit_and_dropped_for_another(self, app):
-        first = repo(app)
-        here = base.Base(first, "main")
-        assert base.remembered(app.root, here) == {}
-        base.remember(app.root, here, {"quick/ok": {"ok": False, "tail": "boom"}})
-        assert base.remembered(app.root, here) == {"quick/ok": {"ok": False, "tail": "boom"}}
-        assert base.remembered(app.root, base.Base("f" * 40, "main")) == {}
+class TestRecorded:
+    def test_results_are_found_under_the_id_they_were_filed_under_and_no_other(self, app):
+        repo(app)
+        base.record(app.root, "aaa", {"k": {"ok": False, "output": "x"}})
+        found = base.recorded(app.root, "aaa")
+        assert found["k"] == {"ok": False, "output": "x"} and found["at"]
+        assert base.recorded(app.root, "bbb") == {} and base.recorded(app.root, None) == {}
         assert not app.git("status", "--porcelain").stdout   # kept in git's own folder, not the app's
 
+    def test_a_later_run_of_other_checks_adds_to_what_is_there(self, app):
+        repo(app)
+        base.record(app.root, "aaa", {"one": {"ok": True, "output": ""}})
+        base.record(app.root, "aaa", {"two": {"ok": False, "output": "x"}, "one": {"ok": False, "output": "y"}})
+        found = base.recorded(app.root, "aaa")
+        assert (found["one"]["ok"], found["two"]["ok"]) == (False, False)
+
+    def test_only_the_newest_versions_of_the_code_are_kept(self, app, monkeypatch):
+        repo(app)
+        monkeypatch.setattr(base, "KEPT", 2)
+        for minute, code in enumerate(("aaa", "bbb", "ccc")):
+            monkeypatch.setattr(base.time, "strftime", lambda _, minute=minute: f"2026-01-01 00:0{minute}")
+            base.record(app.root, code, {"k": {"ok": True, "output": ""}})
+        assert base.recorded(app.root, "aaa") == {}
+        assert base.recorded(app.root, "bbb") and base.recorded(app.root, "ccc")
+
+    @pytest.mark.parametrize("damaged", [
+        "not json", "[]", '{"aaa": []}', '{"aaa": {"at": "x", "checks": []}}', '{"aaa": {"checks": {}}}',
+        '{"aaa": {"at": "x", "checks": {"k": "x"}}}', '{"aaa": {"at": "x", "checks": {"k": {"ok": true}}}}',
+        '{"aaa": {"at": "x", "checks": {"k": {"ok": "yes", "output": ""}}}}',
+    ])
+    def test_a_damaged_file_is_read_as_nothing_remembered(self, app, damaged):
+        repo(app)
+        (app.root / ".git" / base.RESULTS).write_text(damaged)
+        assert "k" not in base.recorded(app.root, "aaa")
+        base.record(app.root, "bbb", {"k": {"ok": True, "output": ""}})   # and it can be written again
+        assert base.recorded(app.root, "bbb")["k"]["ok"] is True
+
+    def test_two_apps_in_one_repository_file_under_different_names(self, app):
+        app.write("a/x.txt", "x\n")
+        app.write("b/x.txt", "x\n")
+        repo(app)
+        assert base.key(app.root / "a", "unit", "works") != base.key(app.root / "b", "unit", "works")
+        assert base.key(app.root / "a", "unit", "works") == base.key(app.root / "a", "unit", "works")
+
     def test_outside_a_repository_nothing_is_kept_and_nothing_breaks(self, app):
-        nowhere = base.Base("0" * 40, "main")
-        base.remember(app.root, nowhere, {"a": {"ok": True, "tail": ""}})
-        assert base.remembered(app.root, nowhere) == {}
+        base.record(app.root, "aaa", {"k": {"ok": True, "output": ""}})
+        assert base.recorded(app.root, "aaa") == {} and base.key(app.root, "s", "c") is None

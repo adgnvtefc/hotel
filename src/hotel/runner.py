@@ -22,6 +22,7 @@ from . import base, state
 from .config import HELPERS_DIR, App, Check, ConfigError, Service, Suite, load_app
 
 TAIL_LINES = 40
+SERVICE = "service"  # the name of the result that says how a suite's service started: not a check of the app
 GUARD_DIR = Path(__file__).resolve().parent / "guard"  # holds the module every check's Python loads
 
 
@@ -36,6 +37,7 @@ class CheckResult:
     note: str = ""
     before: str = ""  # for a failure: how the same check did before this change (see compare)
     new: bool | None = None  # True: this change broke it. False: it already failed. None: not known.
+    output: str = ""  # a fingerprint of everything the check printed, to tell "the same failure" by
 
 
 @dataclass
@@ -152,12 +154,17 @@ def run(  # noqa: PLR0913
             reason="nothing changed since the last passing run",
         )
 
+    code = base.tree(root)  # before anything runs: the id of the code the checks are about to see
     result = execute(app, suites, tier, fail_fast, on_suite, on_check)
+    base.record(root, code, {
+        base.key(root, outcome.name, check.name): {"ok": check.ok, "output": check.output}
+        for outcome in result.suites for check in outcome.checks if check.name != SERVICE
+    })
     result.since = base.find(root)
     if result.since is not None:
         result.size = base.size(root, result.since)
         if not result.ok:
-            compare(app, suites, result, tier)
+            compare(root, result)
 
     if whole_tier:
         saved = state.load(root)
@@ -200,17 +207,29 @@ def execute(  # noqa: PLR0913
                 on_check(suite, check_result)
 
         subs = _placeholders(app.root, suite)
-        env = _environment(app, suite, tier)
+        env = _environment(app.root, suite, tier)
+        ports = guarded_ports(app, suite)
+        service_reached = logs / f"{_slug(suite.name)}__service.reached"
+        service_reached.unlink(missing_ok=True)
         service_proc = None
         try:
             if suite.service:
-                service_proc, started = _start_service(suite, subs, env, app.root, logs)
+                if suite.tier != "live" and service_port(suite) in app.settings.live_ports and _is_ready(suite.service):
+                    record(CheckResult(SERVICE, False, 0.0, note=(
+                        f"port {service_port(suite)} is one of this app's live ports and something already "
+                        "answers on it, so these tests would have run against the live service. They were "
+                        "not run: give the suite a port of its own"
+                    )))
+                    stop = fail_fast
+                    continue
+                service_env = _guard({**env, **suite.service.env}, ports, service_reached)
+                service_proc, started = _start_service(suite, subs, service_env, app.root, logs)
                 record(started)
                 if not started.ok:
                     stop = fail_fast
                     continue
             for check in suite.checks:
-                check_result = _run_check(suite, check, subs, env, app.root, logs)
+                check_result = _run_check(suite, check, subs, env, app.root, logs, ports)
                 record(check_result)
                 if not check_result.ok and fail_fast:
                     stop = True
@@ -218,81 +237,50 @@ def execute(  # noqa: PLR0913
         finally:
             if service_proc is not None:
                 _kill_group(service_proc)
+        reached = _reached(service_reached)
+        if reached:  # the app the suite started tried to use a real service while it was being tested
+            record(CheckResult(SERVICE, False, 0.0, note="it reached for a live service: " + ", ".join(reached)))
 
     result.duration = time.monotonic() - began
     return result
 
 
-def compare(app: App, suites: Sequence[Suite], result: RunResult, tier: str) -> None:
+def compare(root: Path, result: RunResult) -> None:
     """For each failed check, say whether it was already failing before this change.
 
-    The check as it was at the base commit is run on the app as it was at that commit, in a
-    temporary copy. A check that passes there was broken by this change. One that fails there
-    was failing already, and the two outputs are compared so that "already failing" is not
-    said of a check that now fails for a different reason. A result at a commit is remembered,
-    so the copy is only made when a failed check has not been run at this commit before.
+    Nothing is run. Every run files its results under git's id for the code it ran on
+    (base.record), so this looks up what hotel found when it ran on the code exactly as it
+    was at the commit this change is compared with. If hotel never ran on that code, the
+    answer is "not known", never a guess.
     """
     since = result.since
     assert since is not None
-    services = {suite.name for suite in suites if suite.service}
-    failed = [
-        (outcome.name, check) for outcome in result.suites for check in outcome.checks
-        if not check.ok and check.name != "service"
-    ]
-    known = base.remembered(app.root, since)
-    missing = [(s, c) for s, c in failed if f"{s}/{c.name}" not in known and s not in services]
-    if missing:
-        with base.checkout(app.root, since) as copy:
-            for suite_name, check in missing:
-                found = _run_before(copy, suite_name, check.name, tier, app.root)
-                if isinstance(found, str):
-                    check.before = found
-                else:
-                    known[f"{suite_name}/{check.name}"] = found
-        base.remember(app.root, since, known)
-    for suite_name, check in failed:
-        was = known.get(f"{suite_name}/{check.name}")
-        if suite_name in services:
-            check.before = "not compared: this suite starts a service"
-        elif was is None:
-            continue  # _run_before already said why there is nothing to compare with
-        elif was["ok"]:
-            check.before, check.new = f"new: it passes on {since.name}", True
-        elif was["tail"] == _comparable(check.tail, app.root):
-            check.before, check.new = f"was already failing on {since.name}, with the same output", False
-        else:
-            check.before = (
-                f"also fails on {since.name}, but with different output: compare "
-                f"{check.log} with {was['log']}"
-            )
+    earlier = base.recorded(root, base.tree_of(root, since))
+    for outcome in result.suites:
+        for check in outcome.checks:
+            if check.ok or check.name == SERVICE:
+                continue
+            was = earlier.get(base.key(root, outcome.name, check.name))
+            if was is None:
+                check.before = f"not known: hotel has not run this check on {since.name} as it is now"
+            elif was["ok"]:
+                check.before, check.new = f"new: it passed on {since.name} ({earlier['at']})", True
+            elif was["output"] == check.output:
+                check.before, check.new = f"was already failing on {since.name}, with the same output ({earlier['at']})", False
+            else:
+                check.before = f"was already failing on {since.name}, but its output has changed since ({earlier['at']})"
 
 
-def _run_before(copy: Path | None, suite_name: str, check_name: str, tier: str, root: Path) -> dict | str:
-    """Run one check in the copy of the app at the base commit. Returns what to remember,
-    or a sentence saying why it could not be compared."""
-    if copy is None:
-        return "not compared: the earlier version of the app could not be checked out"
+def _fingerprint(log_path: Path, root: Path) -> str:
+    """A fingerprint of everything a check printed, with what differs from run to run taken
+    out first: the folder it ran in, and how long things took."""
     try:
-        before = load_app(copy)
-    except ConfigError:
-        return "not compared: the app had no usable hotel.toml before this change"
-    suite = next((s for s in before.suites if s.name == suite_name), None)
-    check = next((c for c in suite.checks if c.name == check_name), None) if suite else None
-    if suite is None or check is None:
-        return "new check: it did not exist before this change"
-    logs = state.logs_dir(root) / "before"
-    logs.mkdir(exist_ok=True)
-    was = _run_check(suite, check, _placeholders(copy, suite), _environment(before, suite, tier), copy, logs)
-    log = os.path.relpath(logs / f"{_slug(suite.name)}__{_slug(check.name)}.log", root)
-    return {"ok": was.ok, "tail": _comparable(_tail(root / log), copy), "log": log}
-
-
-def _comparable(tail: str, root: Path) -> str:
-    """A check's last lines with what differs from run to run taken out: the folder it ran
-    in, and how long things took."""
+        text = log_path.read_text(errors="replace")
+    except OSError:
+        return ""
     for folder in sorted({str(root), str(root.resolve())}, key=len, reverse=True):  # /private/var before /var
-        tail = tail.replace(folder, ".")
-    return re.sub(r"\b\d+(\.\d+)?\s?(ms|s|sec|seconds?)\b", "N s", tail)
+        text = text.replace(folder, ".")
+    return base.digest(re.sub(r"\b\d+(\.\d+)?\s?(ms|s|sec|seconds?)\b", "N s", text))
 
 
 def app_python(root: Path) -> str:
@@ -321,8 +309,7 @@ def _expand(command: str, subs: dict[str, str]) -> str:
     return command
 
 
-def _environment(app: App, suite: Suite, tier: str) -> dict[str, str]:
-    root = app.root
+def _environment(root: Path, suite: Suite, tier: str) -> dict[str, str]:
     env = dict(os.environ)
     env.update(
         HOTEL="1",
@@ -332,25 +319,44 @@ def _environment(app: App, suite: Suite, tier: str) -> dict[str, str]:
         HOTEL_HELPERS_DIR=str((suite.dir or root) / HELPERS_DIR),
         HOTEL_TIER=tier,
     )
-    env.pop("HOTEL_LIVE_PORTS", None)
-    guarded = guarded_ports(app, suite)
-    if guarded:
-        env["HOTEL_LIVE_PORTS"] = ",".join(str(port) for port in guarded)
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(GUARD_DIR), env.get("PYTHONPATH")]))
     env.update(suite.env)
     return env
 
 
+def service_port(suite: Suite) -> int | None:
+    """The port of the service a suite starts, if it says one."""
+    if suite.service is None:
+        return None
+    try:
+        return suite.service.ready_port or urllib.parse.urlsplit(suite.service.ready_url or "").port
+    except ValueError:  # a ready_url with a port that is not a port: the service check will say so
+        return None
+
+
 def guarded_ports(app: App, suite: Suite) -> list[int]:
     """The live ports this suite's tests may not connect to: all the app lists, except the
-    port of a service the suite itself starts and tests. A live-tier suite is there to use
-    the real thing, so nothing is kept from it."""
+    port of the service the suite itself starts and tests. A live-tier suite is there to use
+    the real thing, so the app's list is not kept from it.
+
+    Ports a hotel run further out already forbids stay forbidden: a check that itself runs
+    `hotel test` on another folder does not get around its own app's list that way."""
+    outer = {int(port) for port in os.environ.get("HOTEL_LIVE_PORTS", "").split(",") if port.isdigit()}
     if suite.tier == "live":
-        return []
-    own = None
-    if suite.service is not None:
-        own = suite.service.ready_port or urllib.parse.urlsplit(suite.service.ready_url or "").port
-    return [port for port in app.settings.live_ports if port != own]
+        return sorted(outer)
+    return sorted(outer | {port for port in app.settings.live_ports if port != service_port(suite)})
+
+
+def _guard(env: dict[str, str], ports: list[int], reached: Path) -> dict[str, str]:
+    """`env` with the guard switched on for these ports. Always applied last, so nothing a
+    suite or a check sets in its own `env` can switch it off."""
+    if not ports:
+        return env
+    return {
+        **env,
+        "HOTEL_LIVE_PORTS": ",".join(str(port) for port in ports),
+        "HOTEL_GUARD_LOG": str(reached),
+        "PYTHONPATH": os.pathsep.join(filter(None, [str(GUARD_DIR), env.get("PYTHONPATH")])),
+    }
 
 
 def _slug(text: str) -> str:
@@ -358,7 +364,8 @@ def _slug(text: str) -> str:
 
 
 def _run_check(  # noqa: PLR0913
-    suite: Suite, check: Check, subs: dict[str, str], env: dict[str, str], root: Path, logs: Path
+    suite: Suite, check: Check, subs: dict[str, str], env: dict[str, str], root: Path, logs: Path,
+    ports: Sequence[int] = (),
 ) -> CheckResult:
     log_path = logs / f"{_slug(suite.name)}__{_slug(check.name)}.log"
     reached_path = log_path.with_suffix(".reached")  # where the guard writes each live port a test reached for
@@ -366,7 +373,7 @@ def _run_check(  # noqa: PLR0913
     began = time.monotonic()
     test_dir = str(check.dir or suite.dir or root)
     subs = {**subs, "{test_dir}": shlex.quote(test_dir)}
-    env = {**env, "HOTEL_TEST_DIR": test_dir, "HOTEL_GUARD_LOG": str(reached_path), **check.env}
+    env = _guard({**env, "HOTEL_TEST_DIR": test_dir, **check.env}, list(ports), reached_path)
     codes: list[int | None] = []  # each run's exit code; None for a run that ran out of time
     with log_path.open("wb") as log:
         for turn in range(1, check.times + 1):
@@ -398,6 +405,7 @@ def _run_check(  # noqa: PLR0913
         log=os.path.relpath(log_path, root),
         tail="" if ok else _tail(log_path),
         note=note,
+        output=_fingerprint(log_path, root),
     )
 
 
@@ -434,13 +442,13 @@ def _start_service(
     assert service is not None
     began = time.monotonic()
     if _is_ready(service):
-        return None, CheckResult("service", True, 0.0, note="already running, reused")
+        return None, CheckResult(SERVICE, True, 0.0, note="already running, reused")
 
     log_path = logs / f"{_slug(suite.name)}__service.log"
     rel_log = os.path.relpath(log_path, root)
     with log_path.open("wb") as log:
         proc = subprocess.Popen(
-            _expand(service.start, subs), shell=True, cwd=root, env={**env, **service.env},
+            _expand(service.start, subs), shell=True, cwd=root, env=env,
             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             start_new_session=True,
         )
@@ -448,14 +456,14 @@ def _start_service(
     def failed(note: str) -> tuple[None, CheckResult]:
         _kill_group(proc)
         return None, CheckResult(
-            "service", False, time.monotonic() - began, exit_code=proc.returncode,
+            SERVICE, False, time.monotonic() - began, exit_code=proc.returncode,
             log=rel_log, tail=_tail(log_path), note=note,
         )
 
     while time.monotonic() - began < service.ready_timeout:
         if _is_ready(service):
             return proc, CheckResult(
-                "service", True, time.monotonic() - began, log=rel_log, note="started"
+                SERVICE, True, time.monotonic() - began, log=rel_log, note="started"
             )
         if proc.poll() is not None:
             return failed("exited before it became ready; the suite's checks were not run")

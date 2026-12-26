@@ -115,3 +115,17 @@ def test_add_and_edit_set_how_many_times_a_test_runs(app):
     too_many = app.hotel("add", "other", "--suite", "model", "--run", "true", "--description", "d", "--why", "w",
                          "--times", "2", "--need", "3")
     assert too_many.returncode == 2 and "--need cannot be more than --times" in too_many.stderr
+
+
+def test_need_without_times_or_times_below_the_stored_need_is_refused_before_it_breaks_the_app(app):
+    app.write("hotel.toml", "")
+    base = ("--suite", "model", "--run", "true", "--description", "d", "--why", "w")
+    alone = app.hotel("add", "one", *base, "--need", "2")
+    assert alone.returncode == 2 and "--need cannot be more than --times (the test runs 1 time)" in alone.stderr
+    assert not (app.root / "suites/model/one").exists()
+
+    assert app.hotel("add", "two", *base, "--times", "5", "--need", "5").returncode == 0
+    lowered = app.hotel("edit", "two", "--suite", "model", "--why", "w", "--times", "3")
+    assert lowered.returncode == 2 and "--need cannot be more than --times (the test runs 3 times)" in lowered.stderr
+    assert app.hotel("edit", "two", "--suite", "model", "--why", "w", "--times", "3", "--need", "3").returncode == 0
+    assert app.hotel("list").returncode == 0      # the app still loads

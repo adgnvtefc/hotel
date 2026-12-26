@@ -10,28 +10,55 @@ written to the file named by HOTEL_GUARD_LOG, because code under test often trea
 connection as "the service is down" and carries on: hotel fails the check from that file,
 whatever the test itself made of it.
 
+Only connections of the kind services answer on (TCP) are refused, and only to this
+machine under one of its own names: localhost, 127.x.x.x, 0.0.0.0, or the same in IPv6,
+however the address is spelled.
+
 Plain old Python on purpose: an app may run its tests on a much older Python than hotel's.
 """
 import errno
 import os
 import socket
+import sys
 import traceback
 
 PORTS = frozenset(int(p) for p in os.environ.get("HOTEL_LIVE_PORTS", "").split(",") if p.strip().isdigit())
-THIS_MAC = frozenset(("127.0.0.1", "localhost", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1"))
 LOG = os.environ.get("HOTEL_GUARD_LOG")
 APP = os.environ.get("HOTEL_APP_ROOT")
 HOST_AND_PORT = 2
+LOOPBACK = 127                      # every IPv4 address that starts with this is this machine
+V4_IN_V6 = b"\0" * 10 + b"\xff\xff"  # how an IPv6 address begins when it carries an IPv4 one
+V6_HERE = (b"\0" * 16, b"\0" * 15 + b"\x01")  # "::" (any address of this machine) and "::1"
 
 
-def _live_port(address):
-    """The port, if this address is one of the app's live services on this Mac."""
-    if not isinstance(address, tuple) or len(address) < HOST_AND_PORT:
-        return None  # a Unix socket's path, which has no port
-    host, port = address[0], address[1]
+def _this_machine(host):
+    """Whether a host, as given to connect(), is this machine under one of its own names."""
     if isinstance(host, bytes):
         host = host.decode("ascii", "replace")
-    return port if port in PORTS and str(host).lower() in THIS_MAC else None
+    host = str(host).lower().split("%")[0]
+    if host in ("", "localhost") or host.endswith(".localhost"):
+        return True
+    try:
+        packed = socket.inet_aton(host)  # also reads short forms such as "127.1" and "0"
+    except (OSError, ValueError):
+        try:
+            packed = socket.inet_pton(socket.AF_INET6, host)
+        except (OSError, ValueError):
+            return False  # some other name: where it leads is not known here
+        if packed in V6_HERE:
+            return True
+        if not packed.startswith(V4_IN_V6):
+            return False
+        packed = packed[len(V4_IN_V6):]
+    return packed[0] == LOOPBACK or not any(packed)
+
+
+def _live_port(sock, address):
+    """The port, if this is a TCP connection to one of the app's live services on this machine."""
+    if sock.type != socket.SOCK_STREAM or not isinstance(address, tuple) or len(address) < HOST_AND_PORT:
+        return None  # not TCP, or a Unix socket's path, which has no port
+    host, port = address[0], address[1]
+    return port if port in PORTS and _this_machine(host) else None
 
 
 def _caller():
@@ -60,7 +87,7 @@ def _note(port):
 
 
 def _connect(self, address):
-    port = _live_port(address)
+    port = _live_port(self, address)
     if port is not None:
         raise ConnectionRefusedError(errno.ECONNREFUSED, _note(port))
     return _REAL["connect"](self, address)
@@ -68,14 +95,27 @@ def _connect(self, address):
 
 def _connect_ex(self, address):
     """connect_ex reports failure as a number and does not raise, so this does the same."""
-    port = _live_port(address)
+    port = _live_port(self, address)
     if port is not None:
         _note(port)
         return errno.ECONNREFUSED
     return _REAL["connect_ex"](self, address)
 
 
+def _run_the_next_one():
+    """Python loads one module named sitecustomize. If the app's Python has its own, this
+    one is in front of it, so run that one too."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for folder in sys.path:
+        other = os.path.join(folder or os.getcwd(), "sitecustomize.py")
+        if os.path.abspath(folder or os.getcwd()) != here and os.path.isfile(other):
+            with open(other) as source:
+                exec(compile(source.read(), other, "exec"), {"__name__": "sitecustomize", "__file__": other})  # noqa: S102
+            return
+
+
 _REAL = {"connect": socket.socket.connect, "connect_ex": socket.socket.connect_ex}
 if PORTS:
     socket.socket.connect = _connect
     socket.socket.connect_ex = _connect_ex
+_run_the_next_one()

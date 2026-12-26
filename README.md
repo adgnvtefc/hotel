@@ -59,31 +59,41 @@ of every check is kept in `.hotel/logs/`.
 
 Besides pass or fail, a run says two things about the change being worked on.
 
-**Whether each failure is new.** A failed check is run a second time on the app as it was
-before the change, so the run can say which failures the change caused:
+**Whether each failure is new.** hotel says which failures the change caused:
 
 ```
 FAILED  2 of 4 checks failed in 9.6s
-  js-lint › rules: was already failing on main, with the same output
-  unit › unittest: new: it passes on main
+  js-lint › rules: was already failing on main, with the same output (2026-12-26 02:10)
+  unit › unittest: new: it passed on main (2026-12-26 02:10)
 1 failure is new in this change
 ```
 
 | It says | It means |
 |---|---|
-| `new: it passes on main` | This change broke it. |
-| `was already failing on main, with the same output` | It failed before the change, in the same way. It is still a failure, and the run still fails. |
-| `also fails on main, but with different output` | It failed before too, but not in the same way, so hotel cannot tell. Both logs are named: compare them. |
-| `new check: it did not exist before this change` | There is nothing to compare with. |
-| `not compared: this suite starts a service` | Two copies of a service cannot share a port, so these are not run twice. |
+| `new: it passed on main` | This change broke it. |
+| `was already failing on main, with the same output` | It failed before the change and printed exactly the same. It is still a failure, and the run still fails. |
+| `was already failing on main, but its output has changed since` | It failed before, but not in the same way: the change may have added to it. Counted as "could not be told". |
+| `not known: hotel has not run this check on main as it is now` | hotel has no result for that code. Run `hotel test` in a folder that holds it (for a branch: the main folder), then run this again. |
 
-How it works: hotel checks the earlier commit out into a temporary folder (a git worktree,
-removed afterwards) and runs there the check as it was then. Before the two outputs are
-compared, folder names and timings are taken out of them. The earlier result is remembered
-in the repo's `.git` folder, so the second run happens once per commit, not on every failure.
-Only what git tracks is in the temporary folder: a check that needs installed packages, data
-or a `.env` may fail there for that reason alone, which shows up as "different output", never
-as "already failing".
+The date is when hotel ran on that earlier code.
+
+How it works: hotel never runs old code again. Every run files each check's result under
+**git's id for the code exactly as it stood** (the id the code would get if it were committed
+that moment: every tracked file as it is, plus new files git does not ignore). A failing run
+looks up the id of the commit it is compared with. So an answer is only ever given when hotel
+really ran on exactly that code, in a real folder with its packages and data in place; and
+work that was tested and then committed as tested counts, with no second run.
+
+- **"The same output"** compares everything the check printed, with folder names and
+  timings taken out, by fingerprint. The output itself is not kept.
+- **Where it is kept:** `hotel-results.json` in the repo's `.git` folder, shared by every
+  worktree, for the 60 most recent versions of the code. Nothing is added to the app's folder.
+- **A stray file makes "not known".** A new file git does not ignore is part of the code's
+  id. If the main folder holds one, runs there are filed under an id no commit has.
+- **Side effect:** to work the id out, git stores a copy of each changed file's content in
+  its object store, as it does for a stash. The files, and what is staged, are not touched.
+- **What can still mislead:** a result is as old as its date. If packages, data or hotel's
+  own shared rules changed since, "it passed on main" may no longer be true of main today.
 
 **How big the change is.**
 
@@ -98,7 +108,8 @@ who did not write it.
 
 Both compare with the same commit, found by the first of these that fits:
 
-1. On a branch with commits of its own: where the branch left `main` (or `master`).
+1. On a branch with commits of its own: where the branch left `main` or `master` (this
+   machine's copy or the remote's, whichever it left most recently).
 2. With uncommitted changes: the last commit.
 3. With commits that are not pushed: what the remote has.
 
@@ -168,12 +179,19 @@ connection as "the service is down" and carries on, so the test alone would neve
 
 - **How:** hotel puts a small module ([guard/sitecustomize.py](src/hotel/guard/sitecustomize.py))
   on `PYTHONPATH`. Every Python a check starts loads it before any test code, whichever
-  Python that is.
+  Python that is. It is switched on last, so nothing a suite or a check sets in its own
+  `env` can switch it off. If the app's Python has a `sitecustomize` of its own, that one
+  still runs.
+- **What counts as this machine:** `localhost`, any `127.x.x.x`, `0.0.0.0`, and the same in
+  IPv6, however the address is written. Only TCP connections are refused.
+- **A service the suite starts** (`[suite.service]`) is the one live port its tests may
+  reach, because hotel started that copy itself. If something already answers on that port,
+  the tests are **not run**: they would have tested the real app. Give the suite its own port.
+  The started service is guarded too, and the suite fails if it reaches for a live port.
+- **Suites in the live tier are not guarded.**
 - **Not covered:** a test not written in Python, a command such as `curl`, a Python started
-  with `-I`, `-E` or `-S`, and a service reached by this machine's network name or address
-  and not as `localhost` or `127.0.0.1`.
-- **Two exceptions:** a suite may reach the port of the service it starts itself
-  (`[suite.service]`), and suites in the live tier are not guarded at all.
+  with `-I`, `-E` or `-S`, and a service reached by this machine's network name or its
+  address on the network (not one of the names above).
 
 ### The live tier, and tests run several times
 

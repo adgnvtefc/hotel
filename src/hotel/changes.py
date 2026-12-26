@@ -82,6 +82,7 @@ class Change:
 def add_test(root: Path, test: NewTest, shared: bool = False, tier: str = "fast") -> Change:
     """Put a new test into a suite, in the app (default) or in hotel's shared suites."""
     _validate(test)
+    _check_repeat(test.settings())
     if test.run is None or test.description is None:
         raise ConfigError("a new test needs --run and --description.")
     if tier not in TIERS:
@@ -132,6 +133,7 @@ def edit_test(root: Path, test: NewTest) -> Change:
 
     current = tomllib.loads((test_dir / TEST_FILE).read_text())
     staging = _stage(test_dir, test.files, test.remove_files)
+    _check_repeat({**current, **given})
     _write_settings(staging, {**current, **given})
     kept_old, cleared = _swap_in(staging, test_dir)
     record = _record(
@@ -204,8 +206,6 @@ def _validate(test: NewTest) -> None:
     for label, value in (("--times", test.times), ("--need", test.need)):
         if value is not None and value < 1:
             raise ConfigError(f"{label} must be 1 or more.")
-    if test.times is not None and test.need is not None and test.need > test.times:
-        raise ConfigError("--need cannot be more than --times.")
     _validate_files(test.files)
 
 
@@ -380,6 +380,14 @@ def _held_by_git(path: Path) -> bool:
     if tracked.returncode != 0 or changed.returncode != 0:
         return False  # not inside a git repository
     return bool(tracked.stdout.strip()) and not changed.stdout.strip()
+
+
+def _check_repeat(settings: dict) -> None:
+    """`need` can be at most `times`, counting what the test already has and what is left out
+    (times: once; need: every run). Otherwise the app's hotel.toml would stop loading."""
+    times = settings.get("times") or 1
+    if (settings.get("need") or times) > times:
+        raise ConfigError(f"--need cannot be more than --times (the test runs {times} time{'s' if times != 1 else ''}).")
 
 
 SETTINGS = ("description", "run", "timeout", "times", "need")  # what a test.toml holds, in this order
