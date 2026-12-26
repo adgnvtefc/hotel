@@ -53,6 +53,8 @@ class Printer:
     def summary(self, result: RunResult) -> None:
         self._line()
         self._line(summary_line(result, self._paint))
+        for line in change_lines(result):
+            self._line(line)
 
 
 def summary_line(result: RunResult, paint=lambda text, code: text) -> str:
@@ -66,6 +68,18 @@ def summary_line(result: RunResult, paint=lambda text, code: text) -> str:
     return paint(
         f"FAILED  {len(result.failed)} of {total} checks failed in {result.duration:.1f}s", _RED
     )
+
+
+def change_lines(result: RunResult) -> list[str]:
+    """How big the change is, and a second line when it is large enough to need another reader."""
+    if result.size is None or result.since is None or not result.size.files:
+        return []
+    size = result.size
+    files = f"{size.files} file{'s' if size.files != 1 else ''}"
+    lines = [f"this change: {files}, +{size.added:,} -{size.removed:,} lines since {result.since.name}"]
+    if size.large:
+        lines.append("large change: have someone who did not write it read it before it is merged")
+    return lines
 
 
 def failures(result: RunResult) -> str:

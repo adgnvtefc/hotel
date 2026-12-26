@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
-from . import state
+from . import base, state
 from .config import HELPERS_DIR, App, Check, ConfigError, Service, Suite, load_app
 
 TAIL_LINES = 40
@@ -54,6 +54,8 @@ class RunResult:
     duration: float = 0.0
     skipped: bool = False
     reason: str = ""
+    since: base.Base | None = None   # what this change is compared with, if anything
+    size: base.Size | None = None    # how big the change is since then
 
     @property
     def ok(self) -> bool:
@@ -75,6 +77,10 @@ class RunResult:
             "skipped": self.skipped,
             "reason": self.reason,
             "duration": round(self.duration, 3),
+            "change": None if self.size is None or self.since is None else {
+                "since": self.since.name, "files": self.size.files,
+                "added": self.size.added, "removed": self.size.removed, "large": self.size.large,
+            },
             "suites": [
                 {
                     "name": suite.name,
@@ -141,6 +147,9 @@ def run(  # noqa: PLR0913
         )
 
     result = execute(app, suites, tier, fail_fast, on_suite, on_check)
+    result.since = base.find(root)
+    if result.since is not None:
+        result.size = base.size(root, result.since)
 
     if whole_tier:
         saved = state.load(root)
