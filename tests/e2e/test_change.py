@@ -171,3 +171,77 @@ def test_json_and_the_text_for_agents_say_whether_a_failure_is_new(app):
     blocked = app.hotel("hook", "claude", stdin=json.dumps({"cwd": str(app.root), "session_id": "s"}))
     assert blocked.returncode == 2
     assert "✗ quick › look  (exit 1; new: it passes on the last commit)" in blocked.stderr
+
+
+# ---- live ports: a test may not reach the app's real, running services ----
+
+PROBE = """
+    import urllib.request
+    try:
+        urllib.request.urlopen("http://127.0.0.1:{port}/health", timeout=5)
+    except OSError:
+        print("the service looked down, carrying on")   # the test itself never notices
+"""
+
+
+def test_a_test_that_reaches_a_live_port_fails_its_check_even_if_it_carried_on(app, free_port):
+    app.write("hotel.toml", f"""
+        [hotel]
+        live_ports = [{free_port}]
+        [[suite]]
+        name = "unit"
+        [[suite.check]]
+        name = "probe"
+        run = "python3 probe.py"
+    """)
+    app.write("probe.py", PROBE.format(port=free_port))
+    done = app.hotel("test")
+    assert done.returncode == 1
+    assert f"a test reached for a live service: port {free_port} from probe.py:4" in done.stdout
+    assert "carrying on" in done.stdout                      # the command itself exited 0
+    assert "hotel.toml's live_ports forbids" in (app.root / ".hotel/logs/unit__probe.log").read_text()
+    assert not list((app.root / ".hotel/logs").glob("*.reached"))
+
+
+def test_without_live_ports_the_same_test_is_left_alone(app, free_port):
+    app.write("hotel.toml", """
+        [[suite]]
+        name = "unit"
+        [[suite.check]]
+        name = "probe"
+        run = "python3 probe.py"
+    """)
+    app.write("probe.py", PROBE.format(port=free_port))
+    assert app.hotel("test").returncode == 0
+
+
+def test_a_suite_may_reach_the_service_it_starts_itself(app, free_port):
+    app.write("hotel.toml", f"""
+        [hotel]
+        live_ports = [{free_port}]
+        [[suite]]
+        name = "smoke"
+        [suite.service]
+        start = "python3 -m http.server {free_port} --bind 127.0.0.1"
+        ready_url = "http://127.0.0.1:{free_port}/"
+        [[suite.check]]
+        name = "fetch"
+        run = "python3 -c 'import urllib.request; urllib.request.urlopen(\\"http://127.0.0.1:{free_port}/\\", timeout=5)'"
+    """)
+    done = app.hotel("test")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_live_ports_must_be_port_numbers(app):
+    app.write("hotel.toml", """
+        [hotel]
+        live_ports = ["8001"]
+        [[suite]]
+        name = "unit"
+        [[suite.check]]
+        name = "ok"
+        run = "true"
+    """)
+    done = app.hotel("test")
+    assert done.returncode == 2
+    assert "live_ports must be a list of port numbers" in done.stderr

@@ -16,6 +16,7 @@ LOCAL_SUITES_DIR = "suites"
 PACKAGED_SUITES_DIR = "_suites"
 TIERS = ("fast", "full")
 ON_FAIL = ("block", "report")
+MAX_PORT = 65535
 
 
 class ConfigError(Exception):
@@ -60,6 +61,7 @@ class Suite:
 class Settings:
     on_fail: str = "block"
     max_attempts: int = 3
+    live_ports: tuple[int, ...] = ()  # the app's real running services: tests may not connect to them
 
 
 @dataclass
@@ -172,7 +174,16 @@ def _parse_settings(raw: object) -> Settings:
         if not isinstance(raw["max_attempts"], int) or raw["max_attempts"] < 0:
             raise ConfigError(f"{MANIFEST}: max_attempts must be a whole number, 0 or more.")
         settings.max_attempts = raw["max_attempts"]
+    if "live_ports" in raw:
+        ports = raw["live_ports"]
+        if not isinstance(ports, list) or not all(_is_port(port) for port in ports):
+            raise ConfigError(f"{MANIFEST}: live_ports must be a list of port numbers, like [8000, 8001].")
+        settings.live_ports = tuple(ports)
     return settings
+
+
+def _is_port(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= MAX_PORT
 
 
 _ENTRY_KEYS = {"name", "use", "tier", "env", "service", "check", "description"}

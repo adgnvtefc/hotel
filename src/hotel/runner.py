@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,7 @@ from . import base, state
 from .config import HELPERS_DIR, App, Check, ConfigError, Service, Suite, load_app
 
 TAIL_LINES = 40
+GUARD_DIR = Path(__file__).resolve().parent / "guard"  # holds the module every check's Python loads
 
 
 @dataclass
@@ -198,7 +200,7 @@ def execute(  # noqa: PLR0913
                 on_check(suite, check_result)
 
         subs = _placeholders(app.root, suite)
-        env = _environment(app.root, suite, tier)
+        env = _environment(app, suite, tier)
         service_proc = None
         try:
             if suite.service:
@@ -271,15 +273,16 @@ def _run_before(copy: Path | None, suite_name: str, check_name: str, tier: str, 
     if copy is None:
         return "not compared: the earlier version of the app could not be checked out"
     try:
-        suite = next((s for s in load_app(copy).suites if s.name == suite_name), None)
+        before = load_app(copy)
     except ConfigError:
-        suite = None
+        return "not compared: the app had no usable hotel.toml before this change"
+    suite = next((s for s in before.suites if s.name == suite_name), None)
     check = next((c for c in suite.checks if c.name == check_name), None) if suite else None
     if suite is None or check is None:
         return "new check: it did not exist before this change"
     logs = state.logs_dir(root) / "before"
     logs.mkdir(exist_ok=True)
-    was = _run_check(suite, check, _placeholders(copy, suite), _environment(copy, suite, tier), copy, logs)
+    was = _run_check(suite, check, _placeholders(copy, suite), _environment(before, suite, tier), copy, logs)
     log = os.path.relpath(logs / f"{_slug(suite.name)}__{_slug(check.name)}.log", root)
     return {"ok": was.ok, "tail": _comparable(_tail(root / log), copy), "log": log}
 
@@ -318,7 +321,8 @@ def _expand(command: str, subs: dict[str, str]) -> str:
     return command
 
 
-def _environment(root: Path, suite: Suite, tier: str) -> dict[str, str]:
+def _environment(app: App, suite: Suite, tier: str) -> dict[str, str]:
+    root = app.root
     env = dict(os.environ)
     env.update(
         HOTEL="1",
@@ -328,8 +332,22 @@ def _environment(root: Path, suite: Suite, tier: str) -> dict[str, str]:
         HOTEL_HELPERS_DIR=str((suite.dir or root) / HELPERS_DIR),
         HOTEL_TIER=tier,
     )
+    env.pop("HOTEL_LIVE_PORTS", None)
+    guarded = guarded_ports(app, suite)
+    if guarded:
+        env["HOTEL_LIVE_PORTS"] = ",".join(str(port) for port in guarded)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(GUARD_DIR), env.get("PYTHONPATH")]))
     env.update(suite.env)
     return env
+
+
+def guarded_ports(app: App, suite: Suite) -> list[int]:
+    """The live ports this suite's tests may not connect to: all the app lists, except the
+    port of a service the suite itself starts and tests."""
+    own = None
+    if suite.service is not None:
+        own = suite.service.ready_port or urllib.parse.urlsplit(suite.service.ready_url or "").port
+    return [port for port in app.settings.live_ports if port != own]
 
 
 def _slug(text: str) -> str:
@@ -340,11 +358,13 @@ def _run_check(  # noqa: PLR0913
     suite: Suite, check: Check, subs: dict[str, str], env: dict[str, str], root: Path, logs: Path
 ) -> CheckResult:
     log_path = logs / f"{_slug(suite.name)}__{_slug(check.name)}.log"
+    reached_path = log_path.with_suffix(".reached")  # where the guard writes each live port a test reached for
+    reached_path.unlink(missing_ok=True)
     began = time.monotonic()
     timed_out = False
     test_dir = str(check.dir or suite.dir or root)
     subs = {**subs, "{test_dir}": shlex.quote(test_dir)}
-    env = {**env, "HOTEL_TEST_DIR": test_dir, **check.env}
+    env = {**env, "HOTEL_TEST_DIR": test_dir, "HOTEL_GUARD_LOG": str(reached_path), **check.env}
     with log_path.open("wb") as log:
         proc = subprocess.Popen(
             _expand(check.run, subs), shell=True, cwd=root, env=env,
@@ -358,7 +378,16 @@ def _run_check(  # noqa: PLR0913
         finally:
             if proc.poll() is None:
                 _kill_group(proc)
-    ok = not timed_out and code in check.ok_exit_codes
+    note = f"timed out after {check.timeout:g}s" if timed_out else ""
+    reached = _reached(reached_path)
+    if reached:
+        note = "; ".join(filter(None, [note, "a test reached for a live service: " + ", ".join(reached)]))
+        with log_path.open("a") as log:
+            log.write(
+                "\nhotel: a test reached for a live service, which hotel.toml's live_ports forbids. "
+                "Point it at a stand-in.\n" + "".join(f"  {line}\n" for line in reached)
+            )
+    ok = not timed_out and code in check.ok_exit_codes and not reached
     return CheckResult(
         name=check.name,
         ok=ok,
@@ -366,8 +395,18 @@ def _run_check(  # noqa: PLR0913
         exit_code=code,
         log=os.path.relpath(log_path, root),
         tail="" if ok else _tail(log_path),
-        note=f"timed out after {check.timeout:g}s" if timed_out else "",
+        note=note,
     )
+
+
+def _reached(path: Path) -> list[str]:
+    """What the guard wrote during a check: each "port 8001 from chat.py:88", once."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return []
+    path.unlink(missing_ok=True)
+    return list(dict.fromkeys(line for line in lines if line))
 
 
 def _start_service(
