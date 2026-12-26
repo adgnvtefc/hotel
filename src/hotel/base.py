@@ -21,6 +21,7 @@ really ran on exactly that code, in a real working folder with everything instal
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -39,15 +40,23 @@ STARTS = (
     ("refs/remotes/origin/main", "origin/main"), ("refs/remotes/origin/master", "origin/master"),
 )
 CHUNK = 1 << 20      # files are read this many bytes at a time when their lines are counted
+LOOKED_AT = 8000     # git calls a file "not text" if it has a zero byte in this many first bytes
 LARGE = 400          # added lines past which a change is called large (see report.change_lines)
 RESULTS = "hotel-results.json"  # in the repo's own git folder, so every worktree of it shares one
-KEPT = 60            # how many versions of the code results are kept for; the oldest go first
+KEPT = 500           # how many versions of the code results are kept for; the least recently used go first
+MOST_NEW = 100 << 20  # bytes of new, uncommitted files past which the code's id is not worked out
+GITLINK = "160000"   # how git marks a folder that is another repository (a submodule)
 
 
 @dataclass
 class Base:
     commit: str
     name: str  # how to say it to a person: "main", "the last commit", "origin/main"
+
+    @property
+    def said(self) -> str:
+        """The name with the commit beside it, since `main` may have moved on since."""
+        return f"{self.name}, commit {self.commit[:7]}"
 
 
 @dataclass
@@ -74,7 +83,7 @@ def find(root: Path) -> Base | None:
     head = _git(root, "rev-parse", "--verify", "--quiet", "HEAD")
     if head is None:
         return None
-    if _git(root, "rev-parse", "--abbrev-ref", "HEAD") not in DEFAULT_BRANCHES:
+    if _git(root, "symbolic-ref", "-q", "HEAD") not in [f"refs/heads/{name}" for name in DEFAULT_BRANCHES]:
         starts = []
         for order, (ref, name) in enumerate(STARTS):
             fork = _git(root, "merge-base", "HEAD", ref)
@@ -120,7 +129,7 @@ def _lines(path: Path) -> int:
     try:
         with path.open("rb") as handle:
             for number, chunk in enumerate(iter(lambda: handle.read(CHUNK), b"")):
-                if number == 0 and b"\0" in chunk:
+                if number == 0 and b"\0" in chunk[:LOOKED_AT]:
                     return 0
                 count, last = count + chunk.count(b"\n"), chunk[-1:]
     except OSError:
@@ -134,21 +143,52 @@ def tree(root: Path) -> str | None:
     have if it were committed right now, so it equals a commit's id for its own code
     (`tree_of`) exactly when the folder holds that commit and nothing else.
 
-    Nothing in the folder or in git's own list of staged files is touched: the id is worked
-    out on a copy of that list. (git does keep a copy of each changed file's content in its
-    object store, as it does for a stash.)
+    Nothing in the folder or the repository is touched: the id is worked out on a copy of
+    git's list of staged files, and what git writes on the way goes to a folder that is
+    thrown away.
+
+    None when the id would not stand for the code, so that nothing is ever filed under it:
+    - the repository holds another repository (a submodule), whose files git does not look into;
+    - git was told to skip files (assume-unchanged, a sparse checkout);
+    - there are more than MOST_NEW bytes of new files, which would make every run slow;
+    - or git cannot do it (not a repository, a file that cannot be read).
     """
     top, index = _git(root, "rev-parse", "--show-toplevel"), _git(root, "rev-parse", "--git-path", "index")
-    if top is None or index is None:
+    objects = _git(root, "rev-parse", "--git-path", "objects")
+    if top is None or index is None or objects is None or _too_much_new(Path(top)):
         return None
-    with tempfile.TemporaryDirectory(prefix="hotel-index-") as holder:
-        copy = Path(holder) / "index"
+    with tempfile.TemporaryDirectory(prefix="hotel-code-") as holder:
+        copy, scratch = Path(holder) / "index", Path(holder) / "objects"
+        scratch.mkdir()
         with contextlib.suppress(OSError):  # a repository with nothing staged yet has no list to copy
-            shutil.copyfile(root / index, copy)
-        env = {**os.environ, "GIT_INDEX_FILE": str(copy)}
+            shutil.copy2(root / index, copy)  # with its time: git trusts files older than its list
+        also = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        env = {
+            **os.environ, "GIT_INDEX_FILE": str(copy), "GIT_OBJECT_DIRECTORY": str(scratch),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.pathsep.join(filter(None, [str((root / objects).resolve()), also])),
+        }
         if _git(Path(top), "add", "--all", env=env) is None:
             return None
+        listed = _git(Path(top), "ls-files", "-s", "-v", env=env)
+        if listed is None or any(_not_looked_into(line) for line in listed.splitlines()):
+            return None
         return _git(Path(top), "write-tree", env=env)
+
+
+def _not_looked_into(line: str) -> bool:
+    """Whether a line of `git ls-files -s -v` is a file whose content git is not reading:
+    a lower-case letter is assume-unchanged, S is skipped, and GITLINK is another repository."""
+    flag, _, rest = line.partition(" ")
+    return flag.islower() or flag == "S" or rest.startswith(GITLINK)
+
+
+def _too_much_new(top: Path) -> bool:
+    new = _git(top, "ls-files", "--others", "--exclude-standard", "-z")
+    total = 0
+    for name in filter(None, (new or "").split("\0")):
+        with contextlib.suppress(OSError):
+            total += os.lstat(top / name).st_size
+    return total > MOST_NEW
 
 
 def tree_of(root: Path, base: Base) -> str | None:
@@ -184,32 +224,73 @@ def _read(path: Path | None) -> dict:
             name: was for name, was in entry["checks"].items()
             if isinstance(was, dict) and isinstance(was.get("ok"), bool) and isinstance(was.get("output"), str)
         }
-        good[code] = {"at": entry["at"], "checks": checks}
+        used = entry.get("used")
+        good[code] = {"at": entry["at"], "used": used if isinstance(used, str) else entry["at"], "checks": checks}
     return good
+
+
+@contextlib.contextmanager
+def _one_at_a_time(path: Path):
+    """Hold the file for one reader-and-writer at a time, so two runs at once (two folders
+    of one repository) never lose each other's results."""
+    try:
+        lock = (path.parent / (path.name + ".lock")).open("w")
+    except OSError:
+        yield
+        return
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _write(path: Path, everything: dict) -> None:
+    """Keep the KEPT most recently used, and swap the file in one step."""
+    newest = sorted(everything, key=lambda each: everything[each]["used"])[-KEPT:]
+    scratch = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        scratch.write_text(json.dumps({each: everything[each] for each in newest}, indent=1) + "\n")
+        os.replace(scratch, path)
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            scratch.unlink()  # still there only if the swap did not happen
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def recorded(root: Path, code: str | None) -> dict:
     """What hotel found the last time it ran on exactly this code: {key: {"ok", "output"}},
-    plus "at", the day of that run. Empty if it never has."""
-    entry = _read(_results_file(root)).get(code or "")
-    return {**entry["checks"], "at": entry["at"]} if entry else {}
+    plus "at", when that run was. Empty if it never has.
+
+    Being looked up counts as being used, so the result for `main` that every branch is
+    compared with is not the one thrown away when the file is full."""
+    path = _results_file(root)
+    if path is None or not code:
+        return {}
+    with _one_at_a_time(path):
+        everything = _read(path)
+        entry = everything.get(code)
+        if entry is None:
+            return {}
+        entry["used"] = _now()
+        _write(path, everything)
+    return {**entry["checks"], "at": entry["at"][:16]}
 
 
 def record(root: Path, code: str | None, checks: dict) -> None:
     """File these results under this code's id. Results already there for other checks stay."""
     path = _results_file(root)
+    checks = {name: was for name, was in checks.items() if name}
     if path is None or code is None or not checks:
         return
-    everything = _read(path)
-    everything[code] = {
-        "at": time.strftime("%Y-%m-%d %H:%M"),
-        "checks": {**everything.get(code, {}).get("checks", {}), **checks},
-    }
-    newest = sorted(everything, key=lambda each: everything[each]["at"])[-KEPT:]
-    with contextlib.suppress(OSError):
-        scratch = path.with_suffix(f".{os.getpid()}.tmp")
-        scratch.write_text(json.dumps({each: everything[each] for each in newest}, indent=1) + "\n")
-        os.replace(scratch, path)  # in one step, so two runs at once never leave half a file
+    with _one_at_a_time(path):
+        everything = _read(path)
+        now = _now()
+        everything[code] = {"at": now, "used": now, "checks": {**everything.get(code, {}).get("checks", {}), **checks}}
+        _write(path, everything)
 
 
 def digest(text: str) -> str:

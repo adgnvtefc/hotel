@@ -21,10 +21,13 @@ import os
 import socket
 import sys
 import traceback
+import unicodedata
 
 PORTS = frozenset(int(p) for p in os.environ.get("HOTEL_LIVE_PORTS", "").split(",") if p.strip().isdigit())
-LOG = os.environ.get("HOTEL_GUARD_LOG")
+LOGS = [path for path in os.environ.get("HOTEL_GUARD_LOG", "").split(os.pathsep) if path]  # a run inside a run: both are told
+OTHER_DOTS = ("\u3002", "\uff0e", "\uff61")  # characters a name lookup reads as "."
 APP = os.environ.get("HOTEL_APP_ROOT")
+ME = os.path.realpath(__file__)
 HOST_AND_PORT = 2
 LOOPBACK = 127                      # every IPv4 address that starts with this is this machine
 V4_IN_V6 = b"\0" * 10 + b"\xff\xff"  # how an IPv6 address begins when it carries an IPv4 one
@@ -35,7 +38,10 @@ def _this_machine(host):
     """Whether a host, as given to connect(), is this machine under one of its own names."""
     if isinstance(host, bytes):
         host = host.decode("ascii", "replace")
-    host = str(host).lower().split("%")[0]
+    host = unicodedata.normalize("NFKC", str(host)).lower().split("%")[0]  # full-width "１２７" reads as "127"
+    for dot in OTHER_DOTS:
+        host = host.replace(dot, ".")
+    host = host.rstrip(".")  # "localhost." is localhost
     if host in ("", "localhost") or host.endswith(".localhost"):
         return True
     try:
@@ -66,7 +72,7 @@ def _caller():
     home = os.path.realpath(APP) + os.sep if APP else None
     for frame in reversed(traceback.extract_stack()):
         path = os.path.realpath(frame.filename)
-        if home and path.startswith(home) and "site-packages" not in path:
+        if home and path.startswith(home) and "site-packages" not in path and path != ME:
             return f"{os.path.relpath(path, home)}:{frame.lineno}"
     return "code outside the app's folder"
 
@@ -74,9 +80,9 @@ def _caller():
 def _note(port):
     """Write the attempt down for hotel, and give the words for the error."""
     where = _caller()
-    if LOG:
+    for path in LOGS:
         try:
-            with open(LOG, "a") as log:
+            with open(path, "a") as log:
                 log.write(f"port {port} from {where}\n")
         except OSError:
             pass
@@ -104,18 +110,24 @@ def _connect_ex(self, address):
 
 def _run_the_next_one():
     """Python loads one module named sitecustomize. If the app's Python has its own, this
-    one is in front of it, so run that one too."""
-    here = os.path.dirname(os.path.abspath(__file__))
+    one is in front of it, so run that one too. A second copy of this guard further along
+    the path (hotel run from inside a hotel run) is stepped over, not run in circles."""
+    done = sys.__dict__.setdefault("_hotel_guard_ran", set())
+    done.add(os.path.dirname(os.path.abspath(__file__)))
     for folder in sys.path:
-        other = os.path.join(folder or os.getcwd(), "sitecustomize.py")
-        if os.path.abspath(folder or os.getcwd()) != here and os.path.isfile(other):
-            with open(other) as source:
+        folder = os.path.abspath(folder or os.getcwd())
+        for other in (os.path.join(folder, "sitecustomize.py"), os.path.join(folder, "sitecustomize", "__init__.py")):
+            if folder in done or not os.path.isfile(other):
+                continue
+            done.add(folder)
+            with open(other, encoding="utf-8") as source:
                 exec(compile(source.read(), other, "exec"), {"__name__": "sitecustomize", "__file__": other})  # noqa: S102
             return
 
 
-_REAL = {"connect": socket.socket.connect, "connect_ex": socket.socket.connect_ex}
-if PORTS:
+if PORTS and not getattr(sys, "_hotel_guard_on", False):
+    sys._hotel_guard_on = True
+    _REAL = {"connect": socket.socket.connect, "connect_ex": socket.socket.connect_ex}
     socket.socket.connect = _connect
     socket.socket.connect_ex = _connect_ex
 _run_the_next_one()

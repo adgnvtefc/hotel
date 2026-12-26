@@ -73,7 +73,10 @@ FAILED  2 of 4 checks failed in 9.6s
 | `new: it passed on main` | This change broke it. |
 | `was already failing on main, with the same output` | It failed before the change and printed exactly the same. It is still a failure, and the run still fails. |
 | `was already failing on main, but its output has changed since` | It failed before, but not in the same way: the change may have added to it. Counted as "could not be told". |
-| `not known: hotel has not run this check on main as it is now` | hotel has no result for that code. Run `hotel test` in a folder that holds it (for a branch: the main folder), then run this again. |
+| `not known: hotel has no result for the code this change started from (main, commit 1a2b3c4)` | hotel has never run on exactly that commit. It will have a result once `hotel test` has run in a folder that holds it. For a branch, that is the main folder, as long as `main` has not moved on since the branch left it; if it has, bring the branch up to date with `main` first. |
+
+`main` here always means the commit where the branch left `main`, which is why the
+"not known" line names it.
 
 The date is when hotel ran on that earlier code.
 
@@ -87,13 +90,22 @@ work that was tested and then committed as tested counts, with no second run.
 - **"The same output"** compares everything the check printed, with folder names and
   timings taken out, by fingerprint. The output itself is not kept.
 - **Where it is kept:** `hotel-results.json` in the repo's `.git` folder, shared by every
-  worktree, for the 60 most recent versions of the code. Nothing is added to the app's folder.
+  worktree, for the 500 most recently used versions of the code. Nothing is added to the
+  app's folder, and no copy of any file is stored.
 - **A stray file makes "not known".** A new file git does not ignore is part of the code's
   id. If the main folder holds one, runs there are filed under an id no commit has.
-- **Side effect:** to work the id out, git stores a copy of each changed file's content in
-  its object store, as it does for a stash. The files, and what is staged, are not touched.
-- **What can still mislead:** a result is as old as its date. If packages, data or hotel's
-  own shared rules changed since, "it passed on main" may no longer be true of main today.
+- **When hotel files nothing,** because it could not be sure which code the checks saw:
+  - a file changed while the checks were running;
+  - the suite's service was already running, so hotel did not start this folder's copy;
+  - the repository holds another repository (a submodule), or git was told to skip files
+    (assume-unchanged, a sparse checkout);
+  - there are more than 100 MB of new, uncommitted files that git does not ignore.
+
+  In the last two cases every answer in that repository is "not known".
+- **What can still mislead:** only what git tracks is part of the id. If the earlier run
+  happened while a file git ignores was missing, or a package or hotel's shared rules were
+  different, "it passed on main" or "was already failing on main" may not be true of main
+  today. The date on the line is the hint: an old one deserves a fresh run in the main folder.
 
 **How big the change is.**
 
@@ -184,10 +196,13 @@ connection as "the service is down" and carries on, so the test alone would neve
   still runs.
 - **What counts as this machine:** `localhost`, any `127.x.x.x`, `0.0.0.0`, and the same in
   IPv6, however the address is written. Only TCP connections are refused.
-- **A service the suite starts** (`[suite.service]`) is the one live port its tests may
-  reach, because hotel started that copy itself. If something already answers on that port,
-  the tests are **not run**: they would have tested the real app. Give the suite its own port.
-  The started service is guarded too, and the suite fails if it reaches for a live port.
+- **A suite that starts its own copy of the app** (`[suite.service]`) starts it on a port
+  that is not in the list. If its port is in the list, the suite's tests are **not run**:
+  nothing could then stop them from reaching the real app, whenever it happens to be up.
+  The started copy is guarded too, and the suite fails if it reaches for a live port.
+- **A command that sets `PYTHONPATH` itself** (`PYTHONPATH=src pytest`) would switch the
+  guard off, so in an app with `live_ports` it is not run. Put it in the suite's or the
+  check's `env`, where hotel adds to it.
 - **Suites in the live tier are not guarded.**
 - **Not covered:** a test not written in Python, a command such as `curl`, a Python started
   with `-I`, `-E` or `-S`, and a service reached by this machine's network name or its

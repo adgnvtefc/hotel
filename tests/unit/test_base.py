@@ -73,6 +73,15 @@ class TestFind:
         assert (found.commit, found.name) == (first, "origin/main")
 
 
+    def test_a_tag_that_is_also_called_main_does_not_hide_which_branch_this_is(self, app):
+        repo(app)
+        app.git("branch", "master")
+        app.write("notes.txt", "more\n")
+        app.git("commit", "-q", "-am", "second")
+        app.git("tag", "main")
+        app.write("notes.txt", "edited\n")
+        assert base.find(app.root).name == "the last commit"
+
     def test_on_main_a_leftover_master_branch_is_not_where_the_work_started(self, app):
         repo(app)
         app.git("branch", "master")                 # the old name, kept after a rename, now behind
@@ -130,6 +139,12 @@ class TestSize:
         first = repo(app)
         app.write("long.txt", "x\n" * (base.LARGE + 1))
         assert base.size(app.root, base.Base(first, "main")).large
+
+    def test_a_zero_byte_far_into_a_text_file_does_not_make_it_count_for_nothing(self, app):
+        first = repo(app)
+        (app.root / "log.txt").write_bytes(b"line\n" * 5000 + b"\0" + b"line\n" * 10)
+        (app.root / "image.bin").write_bytes(b"\0\1\2" + b"line\n" * 10)
+        assert base.size(app.root, base.Base(first, "main")).added == 5010   # as git counts it; the image adds none
 
     def test_a_last_line_with_no_line_break_counts_and_a_link_adds_nothing(self, app, tmp_path):
         first = repo(app)
@@ -201,6 +216,20 @@ class TestTree:
     def test_outside_a_repository_there_is_no_id(self, app):
         assert base.tree(app.root) is None
 
+    def test_too_many_bytes_of_new_files_and_there_is_no_id(self, app, monkeypatch):
+        repo(app)
+        app.write("new.bin", "x" * 5000)
+        assert base.tree(app.root)
+        monkeypatch.setattr(base, "MOST_NEW", 4000)
+        assert base.tree(app.root) is None
+
+    def test_a_sparse_checkout_has_no_id(self, app):
+        app.write("kept/a.txt", "a\n")
+        app.write("left-out/b.txt", "b\n")
+        repo(app)
+        app.git("sparse-checkout", "set", "kept")
+        assert not (app.root / "left-out").exists() and base.tree(app.root) is None
+
 
 class TestRecorded:
     def test_results_are_found_under_the_id_they_were_filed_under_and_no_other(self, app):
@@ -218,14 +247,27 @@ class TestRecorded:
         found = base.recorded(app.root, "aaa")
         assert (found["one"]["ok"], found["two"]["ok"]) == (False, False)
 
-    def test_only_the_newest_versions_of_the_code_are_kept(self, app, monkeypatch):
+    def test_when_full_the_least_recently_used_goes_and_being_looked_up_counts_as_use(self, app, monkeypatch):
         repo(app)
         monkeypatch.setattr(base, "KEPT", 2)
-        for minute, code in enumerate(("aaa", "bbb", "ccc")):
-            monkeypatch.setattr(base.time, "strftime", lambda _, minute=minute: f"2026-01-01 00:0{minute}")
-            base.record(app.root, code, {"k": {"ok": True, "output": ""}})
-        assert base.recorded(app.root, "aaa") == {}
-        assert base.recorded(app.root, "bbb") and base.recorded(app.root, "ccc")
+        clock = iter(f"2026-01-01 00:00:{second:02d}" for second in range(60))
+        monkeypatch.setattr(base, "_now", lambda: next(clock))
+        base.record(app.root, "main", {"k": {"ok": True, "output": ""}})
+        base.record(app.root, "bbb", {"k": {"ok": True, "output": ""}})
+        assert base.recorded(app.root, "main")["at"] == "2026-01-01 00:00"   # read: the one branches are compared with
+        base.record(app.root, "ccc", {"k": {"ok": True, "output": ""}})
+        assert base.recorded(app.root, "bbb") == {}                           # the one nobody asked about went
+        assert base.recorded(app.root, "main") and base.recorded(app.root, "ccc")
+
+    def test_many_runs_filing_at_once_lose_nothing_and_leave_no_scratch_files(self, app):
+        import subprocess
+        import sys
+        repo(app)
+        code = "import sys; from pathlib import Path; from hotel import base; base.record(Path('.'), sys.argv[1], {'k': {'ok': True, 'output': ''}})"
+        runs = [subprocess.Popen([sys.executable, "-c", code, f"id{n}"], cwd=app.root) for n in range(24)]
+        assert [run.wait(timeout=60) for run in runs] == [0] * 24
+        assert all(base.recorded(app.root, f"id{n}") for n in range(24))
+        assert sorted(path.name for path in (app.root / ".git").glob("hotel-results*")) == ["hotel-results.json", "hotel-results.json.lock"]
 
     @pytest.mark.parametrize("damaged", [
         "not json", "[]", '{"aaa": []}', '{"aaa": {"at": "x", "checks": []}}', '{"aaa": {"checks": {}}}',
