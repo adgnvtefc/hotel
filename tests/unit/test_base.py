@@ -218,11 +218,13 @@ class TestTree:
 
     def test_a_split_list_of_staged_files_leaves_nothing_more_in_the_repository(self, app):
         repo(app)
+        app.git("config", "core.splitIndex", "true")
         app.git("update-index", "--split-index")
         before = sorted(path.name for path in (app.root / ".git").iterdir())
         clean = base.tree(app.root)
-        for change in ("two\n", "three\n"):
+        for change in ("two\n", "three\n", "four\n", "five\n"):
             app.write("notes.txt", change)
+            app.write(f"new-{change.strip()}.txt", change)
             assert base.tree(app.root) != clean
         assert sorted(path.name for path in (app.root / ".git").iterdir()) == before
 
