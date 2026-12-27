@@ -66,7 +66,7 @@ def hook(stdin_text: str) -> int:
         settings = load_app(root).settings
         result = run(root, tier="fast", if_changed=True)
         ok, skipped = result.ok, result.skipped
-        headline = report.summary_line(result)
+        headline = "\n".join([report.summary_line(result), *report.closing_lines(result)])
         details = "" if ok else report.failures(result)
     except ConfigError as error:
         ok, skipped = False, False
@@ -101,7 +101,7 @@ def hook(stdin_text: str) -> int:
         del attempts[stale]
     state.save(root, saved)
     sys.stderr.write(
-        f"hotel: {headline} (fix attempt {attempt} of {settings.max_attempts}).\n"
+        f"hotel: fix attempt {attempt} of {settings.max_attempts}. {headline}\n"
         "The work is not finished while these checks fail. Fix the cause in the code "
         "(do not weaken or delete the checks), then finish again. "
         "Re-run them yourself with `hotel test`.\n\n"

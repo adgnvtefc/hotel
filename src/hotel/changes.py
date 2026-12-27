@@ -47,7 +47,7 @@ class NewTest:
     """What `hotel add` and `hotel edit` are given.
 
     `add` needs `run` and `description`. For `edit`, whatever is left as None or empty is
-    kept from the current version: its command, description, timeout and files.
+    kept from the current version: its command, description, timeout, times, need and files.
     """
 
     suite: str
@@ -58,6 +58,12 @@ class NewTest:
     files: list[Path] = field(default_factory=list)
     remove_files: list[str] = field(default_factory=list)
     timeout: float | None = None
+    times: int | None = None  # run the command this many times
+    need: int | None = None   # this many of them must pass (default: all)
+
+    def settings(self) -> dict:
+        """What was given of the things a test.toml holds."""
+        return {key: getattr(self, key) for key in SETTINGS}
 
 
 @dataclass
@@ -76,6 +82,7 @@ class Change:
 def add_test(root: Path, test: NewTest, shared: bool = False, tier: str = "fast") -> Change:
     """Put a new test into a suite, in the app (default) or in hotel's shared suites."""
     _validate(test)
+    _check_repeat(test.settings())
     if test.run is None or test.description is None:
         raise ConfigError("a new test needs --run and --description.")
     if tier not in TIERS:
@@ -95,7 +102,7 @@ def add_test(root: Path, test: NewTest, shared: bool = False, tier: str = "fast"
             f'description = ""  # what this suite proves about the app\ntier = "{tier}"\n'
         )
     test_dir.mkdir(parents=True)
-    _write_settings(test_dir, test.description, test.run, test.timeout)
+    _write_settings(test_dir, test.settings())
     _copy_in(test_dir, test.files)
     listed = list_suite_in_manifest(root, test.suite, tier)
     record = _record(suite_dir.parent, "added", f"{test.suite}/{test.name}", test.why)
@@ -105,9 +112,11 @@ def add_test(root: Path, test: NewTest, shared: bool = False, tier: str = "fast"
 def edit_test(root: Path, test: NewTest) -> Change:
     """Change a test. What `test` leaves out is kept; the current version is kept as `<name>_old`."""
     _validate(test)
-    given = (test.run, test.description, test.timeout)
-    if all(value is None for value in given) and not test.files and not test.remove_files:
-        raise ConfigError("nothing to change: give --run, --description, --timeout, --file or --remove-file.")
+    given = {key: value for key, value in test.settings().items() if value is not None}
+    if not given and not test.files and not test.remove_files:
+        raise ConfigError(
+            "nothing to change: give --run, --description, --timeout, --times, --need, --file or --remove-file."
+        )
     suite_dir = _suite_dir_for_edit(root, test.suite)
     test_dir = suite_dir / test.name
     if not (test_dir / TEST_FILE).is_file():
@@ -124,12 +133,8 @@ def edit_test(root: Path, test: NewTest) -> Change:
 
     current = tomllib.loads((test_dir / TEST_FILE).read_text())
     staging = _stage(test_dir, test.files, test.remove_files)
-    _write_settings(
-        staging,
-        test.description if test.description is not None else str(current.get("description", "")),
-        test.run if test.run is not None else str(current["run"]),
-        test.timeout if test.timeout is not None else current.get("timeout"),
-    )
+    _check_repeat({**current, **given})
+    _write_settings(staging, {**current, **given})
     kept_old, cleared = _swap_in(staging, test_dir)
     record = _record(
         suite_dir.parent, "edited", f"{test.suite}/{test.name}", test.why, _note(kept_old, cleared)
@@ -198,6 +203,9 @@ def _validate(test: NewTest) -> None:
             raise ConfigError(f"{label} cannot be empty.")
     if test.timeout is not None and test.timeout <= 0:
         raise ConfigError("--timeout must be a positive number of seconds.")
+    for label, value in (("--times", test.times), ("--need", test.need)):
+        if value is not None and value < 1:
+            raise ConfigError(f"{label} must be 1 or more.")
     _validate_files(test.files)
 
 
@@ -374,10 +382,24 @@ def _held_by_git(path: Path) -> bool:
     return bool(tracked.stdout.strip()) and not changed.stdout.strip()
 
 
-def _write_settings(folder: Path, description: str, run: str, timeout: float | None) -> None:
-    lines = [f"description = {_toml_string(description.strip())}", f"run = {_toml_string(run.strip())}"]
-    if timeout is not None:
-        lines.append(f"timeout = {timeout:g}")
+def _check_repeat(settings: dict) -> None:
+    """`need` can be at most `times`, counting what the test already has and what is left out
+    (times: once; need: every run). Otherwise the app's hotel.toml would stop loading."""
+    times = settings.get("times") or 1
+    if (settings.get("need") or times) > times:
+        raise ConfigError(f"--need cannot be more than --times (the test runs {times} time{'s' if times != 1 else ''}).")
+
+
+SETTINGS = ("description", "run", "timeout", "times", "need")  # what a test.toml holds, in this order
+
+
+def _write_settings(folder: Path, settings: dict) -> None:
+    """Write a test's test.toml. A setting that is missing or None is left out."""
+    lines = []
+    for key in SETTINGS:
+        value = settings.get(key, "" if key == "description" else None)
+        if value is not None:
+            lines.append(f"{key} = {_toml_string(value.strip())}" if isinstance(value, str) else f"{key} = {value:g}")
     (folder / TEST_FILE).write_text("\n".join(lines) + "\n")
 
 

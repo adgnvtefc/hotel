@@ -21,7 +21,8 @@ The plan is three levels, run in this order:
 | **Test** | One command that passes (exit code 0) or fails. Example: `pytest -q`. Also called a check. |
 | **Suite** | A named group of tests with one purpose. Example: `python-lint`. |
 | **Manifest** | `hotel.toml` in an app's root folder. Lists the suites that app runs. |
-| **Tier** | How often a suite runs. `fast` runs every time edits are finished; `full` also runs slow suites. |
+| **Tier** | When a suite runs. `fast` runs every time edits are finished; `full` also runs slow suites; `live` holds suites that need the real thing (a real model, a real service) and runs only when asked for. |
+| **Live port** | The port of one of the app's real, running services. Listed in the manifest so that no test can connect to it. |
 | **Service** | A process a suite needs while it runs, usually the app itself. hotel starts it, waits until it answers, and stops it afterwards. This is what makes end-to-end suites possible. |
 | **Adapter** | The glue that makes hotel run automatically for one tool (Claude Code, git, other AI agents). |
 
@@ -42,7 +43,8 @@ this repo (including new shared suites) take effect immediately.
 cd my-app
 hotel init                        # writes hotel.toml, picking suites that fit the project
 hotel test                        # run the fast tier
-hotel test --full                 # run everything, including end-to-end suites
+hotel test --full                 # also run the slow end-to-end suites
+hotel test --live                 # run only the suites that need the real thing (see "The live tier")
 hotel test smoke                  # run one suite by name
 hotel list                        # what this app runs, and which shared suites exist
 hotel new checkout-flow           # create a suite that lives in this app
@@ -53,6 +55,79 @@ hotel install claude git agents   # make it run automatically (see below)
 Exit codes: `0` everything passed, `1` something failed, `2` hotel could not run
 (missing or invalid `hotel.toml`). Add `--json` for machine-readable results. Full output
 of every check is kept in `.hotel/logs/`.
+
+## What a run tells you
+
+Besides pass or fail, a run says two things about the change being worked on.
+
+**Whether each failure is new.** hotel says which failures the change caused:
+
+```
+FAILED  2 of 4 checks failed in 9.6s
+  js-lint › rules: was already failing on main, with the same output (2026-12-26 02:10)
+  unit › unittest: new: it passed on main (2026-12-26 02:10)
+1 failure is new in this change
+```
+
+| It says | It means |
+|---|---|
+| `new: it passed on main` | This change broke it. |
+| `was already failing on main, with the same output` | It failed before the change and printed exactly the same. It is still a failure, and the run still fails. |
+| `was already failing on main, but its output has changed since` | It failed before, but not in the same way: the change may have added to it. Counted as "could not be told". |
+| `not known: hotel has no result for the code this change started from (main, commit 1a2b3c4)` | hotel has never run on exactly that commit. It will have a result once `hotel test` has run in a folder that holds it. For a branch, that is the main folder, as long as `main` has not moved on since the branch left it; if it has, bring the branch up to date with `main` first. |
+
+`main` here always means the commit where the branch left `main`, which is why the
+"not known" line names it.
+
+The date is when hotel ran on that earlier code.
+
+How it works: hotel never runs old code again. Every run files each check's result under
+**git's id for the code exactly as it stood** (the id the code would get if it were committed
+that moment: every tracked file as it is, plus new files git does not ignore). A failing run
+looks up the id of the commit it is compared with. So an answer is only ever given when hotel
+really ran on exactly that code, in a real folder with its packages and data in place; and
+work that was tested and then committed as tested counts, with no second run.
+
+- **"The same output"** compares everything the check printed, with folder names and
+  timings taken out, by fingerprint. The output itself is not kept.
+- **Where it is kept:** `hotel-results.json` in the repo's `.git` folder, shared by every
+  worktree, for the 500 most recently used versions of the code. Nothing is added to the
+  app's folder, and no copy of any file is stored.
+- **A stray file makes "not known".** A new file git does not ignore is part of the code's
+  id. If the main folder holds one, runs there are filed under an id no commit has.
+- **When hotel files nothing,** because it could not be sure which code the checks saw:
+  - a file changed while the checks were running;
+  - the suite's service was already running, so hotel did not start this folder's copy;
+  - the repository holds another repository (a submodule), or git was told to skip files
+    (assume-unchanged, a sparse checkout);
+  - there are more than 100 MB of new, uncommitted files that git does not ignore.
+
+  In the last two cases every answer in that repository is "not known".
+- **What can still mislead:** only what git tracks is part of the id. If the earlier run
+  happened while a file git ignores was missing, or a package or hotel's shared rules were
+  different, "it passed on main" or "was already failing on main" may not be true of main
+  today. The date on the line is the hint: an old one deserves a fresh run in the main folder.
+
+**How big the change is.**
+
+```
+this change: 25 files, +1,327 -70 lines since main
+large change: have someone who did not write it read it before it is merged
+```
+
+The second line appears past 400 added lines (`LARGE` in [base.py](src/hotel/base.py)).
+Tests passing says the code does what its author thought of; a large change needs a reader
+who did not write it.
+
+Both compare with the same commit, found by the first of these that fits:
+
+1. On a branch with commits of its own: where the branch left `main` or `master` (this
+   machine's copy or the remote's, whichever it left most recently).
+2. With uncommitted changes: the last commit.
+3. With commits that are not pushed: what the remote has.
+
+Outside a git repository, or with nothing changed, neither is shown. `--json` carries both
+(`change`, and `before` and `new` on each failed check).
 
 ## Where suites live
 
@@ -66,6 +141,7 @@ A `[[suite]]` entry in `hotel.toml` is resolved in this order:
 [hotel]
 on_fail = "block"      # "block": stop the agent / commit until fixed. "report": show failures only.
 max_attempts = 3       # how many times in a row an AI agent is sent back to fix before it may stop
+live_ports = [8000]    # this app's real, running services: no test may connect to them (see "Live ports")
 
 [[suite]]
 name = "python-lint"   # shared suite
@@ -94,13 +170,85 @@ Placeholders in commands: `{app}` the app root, `{suite_dir}` the suite's folder
 `HOTEL_APP_ROOT`, `HOTEL_SUITE`, `HOTEL_SUITE_DIR`, `HOTEL_TEST_DIR`, `HOTEL_HELPERS_DIR`
 and `HOTEL_TIER` as environment variables.
 
+### Live ports
+
+Tests must never touch an app's real services. `live_ports` makes that a rule hotel keeps,
+instead of one each test has to remember:
+
+```toml
+[hotel]
+live_ports = [8000, 8001]   # the model server and the gateway that really run on this machine
+```
+
+While a check runs, a connection from its tests to one of those ports on this machine is
+refused, and the check fails with the line that tried:
+
+```
+✗ unittest   (exit 0; a test reached for a live service: port 8001 from chat.py:88)
+```
+
+The check fails even when the test passed. Code under test usually treats a refused
+connection as "the service is down" and carries on, so the test alone would never show it.
+
+- **How:** hotel puts a small module ([guard/sitecustomize.py](src/hotel/guard/sitecustomize.py))
+  on `PYTHONPATH`. Every Python a check starts loads it before any test code, whichever
+  Python that is. It is switched on last, so nothing a suite or a check sets in its own
+  `env` can switch it off. If the app's Python has a `sitecustomize` of its own, that one
+  still runs.
+- **What counts as this machine:** `localhost`, any `127.x.x.x`, `0.0.0.0`, and the same in
+  IPv6, however the address is written. Only TCP connections are refused.
+- **A suite that starts its own copy of the app** (`[suite.service]`) starts it on a port
+  that is not in the list. If its port is in the list, the suite's tests are **not run**:
+  nothing could then stop them from reaching the real app, whenever it happens to be up.
+  The started copy is guarded too, and the suite fails if it reaches for a live port.
+- **A command that sets or clears `PYTHONPATH` itself** (`PYTHONPATH=src pytest`,
+  `env -i …`) would switch the guard off, so in an app with `live_ports` it is not run, and
+  a service started that way is not started. Put it in the suite's or the check's `env`,
+  where hotel adds to it, or add to it yourself (`PYTHONPATH=src:$PYTHONPATH`).
+- **Suites in the live tier are not guarded.**
+- **Not covered.** The guard is a safety net for honest mistakes, not a wall:
+  - a test not written in Python, or a command such as `curl`;
+  - a script or Makefile the command runs that sets `PYTHONPATH` itself (hotel only reads
+    the command in `hotel.toml`), and a Python started with `-I`, `-E` or `-S`;
+  - a Python package that connects with its own C code instead of Python's sockets
+    (some database drivers do);
+  - a service reached by this machine's network name or its address on the network.
+
+### The live tier, and tests run several times
+
+Some things can only be checked against the real thing: does the real model sort this
+message correctly? Those tests go in a suite with `tier = "live"`. `hotel test --live` runs
+the live suites and nothing else; `hotel test` and `hotel test --full` never run them, and
+neither does any hook.
+
+A model does not answer the same way every time, so one passing run proves little. A test
+can say how many times to run and how many of those runs must pass:
+
+```toml
+[[suite]]
+name = "sorter"
+tier = "live"
+[[suite.check]]
+name = "a-photo-alone-is-chat"
+run = "python3 sorts.py photo-alone"
+times = 5        # run it 5 times
+need = 5         # all 5 must pass (the default; a lower number allows some misses)
+```
+
+```
+✓ a-photo-alone-is-chat     11.20s  (5 of 5 runs passed)
+```
+
+`times` and `need` work in any tier, for example to catch a test that fails now and then.
+With `hotel add` they are `--times` and `--need`.
+
 A suite folder holds its tests in two ways. Both run:
 
 ```
 suites/signup/
   suite.toml               the suite: description, tier, optional [[check]] blocks written by hand
   can-sign-up/             a test added with `hotel add` = one folder
-    test.toml              description, run command, optional timeout
+    test.toml              description, run command, optional timeout, times and need
     test_signup.py         any file the test needs
   can-sign-up_old/         previous version kept by `hotel edit`; never runs
   helpers/                 files every test in the suite can use (`hotel helpers`); never runs
@@ -310,7 +458,8 @@ hotel helpers --suite signup --file scratch/fake_server.py \
   suite in `hotel.toml` if it is new. With `--shared` the test goes into hotel's own
   `suites/` folder instead, for tests general enough to be useful to any app.
 - `edit` changes a test. Give `--why` and only what changes: `--run`, `--description`,
-  `--timeout`, `--file` (adds a file or replaces one of the same name) or `--remove-file NAME`.
+  `--timeout`, `--times`, `--need`, `--file` (adds a file or replaces one of the same name)
+  or `--remove-file NAME`.
   Everything else is kept. The old version is kept beside it as `<test>_old` and never runs.
 - `helpers` adds, replaces or removes files in `suites/<suite>/helpers/`, for files several
   tests share, such as a fake server. A test's command finds the folder at `{helpers_dir}`.
@@ -347,6 +496,19 @@ so a turn with no edits costs nothing.
 With `on_fail = "block"`, a failing run sends Claude back to fix the cause, up to
 `max_attempts` times in a row, then lets it stop and tells you what is still failing.
 A blocked commit can be bypassed once with `git commit --no-verify`.
+
+## Two rules hotel cannot check
+
+`hotel install agents` writes these into `AGENTS.md` with the rest. No tool enforces them.
+
+1. **A large change, or one that crosses projects, gets a reader who did not write it**
+   before it is merged. hotel says when a change is large; it cannot know that the work
+   spans several repos. Example: a change of 1,300 lines passed 1,261 tests and a rehearsal
+   with the real model, and a second reader still found three bugs in ten minutes.
+2. **A promise gets a test that would fail if the promise were false.** When a README or a
+   design says "the photo's location is removed", there is a test that puts in a photo with a
+   location and checks that it is gone. A test that only shows the feature running is not that
+   test. Example: a system command for shrinking photos ran without error and kept the location.
 
 ## Developing hotel
 

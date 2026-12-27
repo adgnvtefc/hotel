@@ -14,8 +14,11 @@ TEST_FILE = "test.toml"
 HELPERS_DIR = "helpers"  # files every test in a suite can use; never a test itself
 LOCAL_SUITES_DIR = "suites"
 PACKAGED_SUITES_DIR = "_suites"
-TIERS = ("fast", "full")
+# fast: every time edits are finished. full: also the slow end-to-end suites.
+# live: suites that need the real thing (a real model, a real service). Only run when asked for.
+TIERS = ("fast", "full", "live")
 ON_FAIL = ("block", "report")
+MAX_PORT = 65535
 
 
 class ConfigError(Exception):
@@ -31,6 +34,8 @@ class Check:
     env: dict[str, str] = field(default_factory=dict)
     description: str = ""
     dir: Path | None = None  # set for a test that has its own folder inside the suite
+    times: int = 1  # how many times the command is run
+    need: int = 1   # how many of those runs must pass (for a test whose answer can vary, like a model's)
 
 
 @dataclass
@@ -60,6 +65,7 @@ class Suite:
 class Settings:
     on_fail: str = "block"
     max_attempts: int = 3
+    live_ports: tuple[int, ...] = ()  # the app's real running services: tests may not connect to them
 
 
 @dataclass
@@ -172,7 +178,20 @@ def _parse_settings(raw: object) -> Settings:
         if not isinstance(raw["max_attempts"], int) or raw["max_attempts"] < 0:
             raise ConfigError(f"{MANIFEST}: max_attempts must be a whole number, 0 or more.")
         settings.max_attempts = raw["max_attempts"]
+    if "live_ports" in raw:
+        ports = raw["live_ports"]
+        if not isinstance(ports, list) or not all(_is_port(port) for port in ports):
+            raise ConfigError(f"{MANIFEST}: live_ports must be a list of port numbers, like [8000, 8001].")
+        settings.live_ports = tuple(ports)
     return settings
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _is_port(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= MAX_PORT
 
 
 _ENTRY_KEYS = {"name", "use", "tier", "env", "service", "check", "description"}
@@ -249,9 +268,18 @@ def _parse_check(raw: object, where: str) -> Check:
     codes = raw.get("ok_exit_codes", [0])
     if not isinstance(codes, list) or not all(isinstance(c, int) for c in codes):
         raise ConfigError(f"{where}: check '{raw['name']}' ok_exit_codes must be a list of numbers.")
+    times = raw.get("times", 1)
+    need = raw.get("need", times)
+    if not _is_count(times) or not _is_count(need) or need > times:
+        raise ConfigError(
+            f"{where}: check '{raw['name']}' needs `times` to be a whole number, 1 or more, and "
+            f"`need` to be from 1 to `times`."
+        )
     return Check(
         name=raw["name"],
         run=raw["run"],
+        times=times,
+        need=need,
         timeout=_number(raw.get("timeout", 600), f"{where}: check '{raw['name']}' timeout"),
         ok_exit_codes=tuple(codes),
         env=_str_table(raw.get("env", {}), where),
