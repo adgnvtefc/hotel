@@ -1,5 +1,6 @@
-"""The shared secrets check's rules: what counts as a key, a phone number, an email address
-or a home-folder path, and what says plainly enough that it is made up.
+"""The shared secrets check's own rules: what counts as a phone number, an email address or a
+home-folder path, and what says plainly enough that it is made up. Keys are gitleaks' job;
+the end-to-end tests cover them.
 
 Every private-looking value here is put together from pieces, so that this file itself holds
 none: hotel runs the same check on its own repo.
@@ -18,40 +19,10 @@ spec.loader.exec_module(check)
 PHONE = "+1415" + "2671234"
 EMAIL = "dana" + "@" + "mailbox.org"
 HOME = "/" + "Users/dana"
-AWS = "AKIA" + "Q7" * 8
-LONG = "9f8e7d6c5b4a" + "39281706abcd"
 
 
 def kinds(line):
     return [kind for kind, _ in check.found_in(line)]
-
-
-@pytest.mark.parametrize("line", [
-    f'aws = "{AWS}"',
-    "token: gh" + "p_" + "a1B2" * 9,
-    "sk" + "-ant-" + "a1B2c3D4" * 4,
-    "xox" + "b-123456789012-abcdefghij",
-    "-----BEGIN RSA " + "PRIVATE KEY-----",
-    "Authorization: Bear" + "er " + "a1B2c3D4" * 5,
-    f'API_KEY = "{LONG}"',
-    f"OMLX_API_KEY={LONG}",
-    f'"password": "{LONG}",',
-])
-def test_a_key_is_found(line):
-    assert kinds(line) == ["key"]
-
-
-@pytest.mark.parametrize("line", [
-    'API_KEY = os.environ["OMLX_API_KEY"]',            # read from somewhere, not written down
-    "token = secrets.token_urlsafe(32)",
-    'API_KEY = "your-api-key-goes-here-1234"',        # says it is a placeholder
-    'TOKEN = "test-token-0123456789abcdef"',          # says it is for a test
-    'key = "short1"',
-    "monkey = 1234567890123456",                       # a number, and no letters in it
-    "sha = 9f8e7d6c5b4a39281706abcd",                  # long, but the name doesn't say it is a secret
-])
-def test_what_is_not_a_key(line):
-    assert kinds(line) == []
 
 
 @pytest.mark.parametrize("number", [PHONE, "(415) " + "267-1234", "415-267" + "-1234", "415.267" + ".1234", "+4420" + "71234567"])
@@ -99,3 +70,10 @@ def test_which_files_are_read(monkeypatch):
     monkeypatch.setenv("HOTEL_SECRETS_SKIP", "data/downloads assets/original.pixil")
     assert not check.checked("data/downloads/crawl/AUTHORS") and not check.checked("assets/original.pixil")
     assert check.checked("data/downloads-notes.md") and check.checked("assets/other.pixil")
+
+
+def test_without_gitleaks_nothing_passes(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(check, "gitleaks", lambda: None)
+    monkeypatch.chdir(tmp_path)
+    assert check.main() == 1
+    assert "brew install gitleaks" in capsys.readouterr().out

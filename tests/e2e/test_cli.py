@@ -1,8 +1,10 @@
 """End-to-end: run the real `hotel` command against throwaway apps and check what it does."""
 
 import json
+import secrets
 import shutil
 import socket
+import string
 from pathlib import Path
 
 import pytest
@@ -143,9 +145,9 @@ def test_shared_python_lint_suite_passes_clean_code_and_names_what_is_wrong(app)
     assert "pkg/magic.py:2" in done.stdout and "PLR2004" in done.stdout
 
 
-# Put together from pieces, so this file holds no phone number or key itself.
+# Put together from pieces, or made fresh on each run, so this file holds no phone number or key itself.
 A_PHONE = "+1415" + "2671234"
-A_KEY = "AKIA" + "Q7" * 8
+A_KEY = "gh" + "p_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
 
 
 def test_shared_secrets_suite_says_where_something_private_is_and_never_what_it_is(app):
@@ -175,13 +177,28 @@ def test_secrets_suite_finds_a_key_that_was_committed_and_removed_until_it_is_pu
     app.git("commit", "-q", "-m", "read the key from the environment")
     done = app.hotel("test")
     assert done.returncode == 1  # gone from the file, but the commit that added it would be pushed
-    assert "config.py: key, added in commit" in done.stdout and A_KEY not in done.stdout
+    assert "config.py: key (github-pat), added in commit" in done.stdout and A_KEY not in done.stdout
 
     remote = tmp_path / "remote.git"
     app.git("init", "-q", "--bare", str(remote))
     app.git("remote", "add", "origin", str(remote))
     app.git("push", "-q", "origin", "main")
     assert app.hotel("test").returncode == 0  # already pushed: this check is about what a push would add
+
+
+def test_secrets_suite_finds_keys_with_gitleaks_in_the_files_git_keeps(app):
+    app.write("hotel.toml", '[[suite]]\nname = "secrets"\n')
+    app.git("init", "-q", "-b", "main")
+    app.write(".gitignore", ".env\n")
+    app.write(".env", f"TOKEN={A_KEY}\n")  # ignored by git: never pushed, so not reported
+    app.write("deploy.py", f'TOKEN = "{A_KEY}"  # not-a-secret: revoked, kept to show the format\n')
+    assert app.hotel("test").returncode == 0
+
+    app.write("deploy.py", f'# the deploy token\nTOKEN = "{A_KEY}"\n')
+    done = app.hotel("test")
+    assert done.returncode == 1
+    assert "deploy.py:2: key (github-pat)" in done.stdout and A_KEY not in done.stdout
+    assert ".env" not in done.stdout
 
 
 def test_secrets_suite_skips_the_paths_an_app_names(app):

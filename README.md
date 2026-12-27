@@ -30,6 +30,7 @@ The plan is three levels, run in this order:
 ```bash
 uv tool install --editable /path/to/hotel
 npm install --prefix /path/to/hotel/suites/js-lint   # once, for the JavaScript linter
+brew install gitleaks                                 # once, for the secrets suite
 ```
 
 `hotel` is then available in every folder. Because the install is editable, changes to
@@ -195,21 +196,28 @@ The suite is one test, `scan` ([`suites/secrets/scan/check.py`](suites/secrets/s
 It reads every file git does not ignore, and every line added by a commit that is on no
 remote yet: a key that was committed and then removed is still pushed with the history.
 
+Keys are found by [gitleaks](https://github.com/gitleaks/gitleaks), an established, free
+scanner (MIT license) that runs on this machine and knows the key formats of hundreds of
+services. Its own rules are used as they come;
+[`gitleaks.toml`](suites/secrets/scan/gitleaks.toml) only adds the `not-a-secret` exemption.
+Gitleaks does not look for personal details, so the check finds those itself. Without
+gitleaks installed (`brew install gitleaks`) the test fails rather than pass unchecked.
+
 | Kind | Fails when it finds |
 |---|---|
-| `key` | A key in a published format (AWS, GitHub, Slack, Google, `sk-...`, a private key block, a `Bearer` token), or one long literal given to a name that says it is a key, token, secret or password, as in `API_KEY = "9f8e…"`. |
+| `key` | Anything gitleaks finds. The report names gitleaks' rule: `key (github-pat)`. |
 | `phone` | A phone number: `+` and 10 to 15 digits, or a US number written with separators. Ten bare digits are not flagged; they could be anything. |
 | `email` | An email address. |
 | `home path` | A path into someone's home folder, which names the account: `/Users/<name>/`. |
 
-It prints where, never what: `notify.py:2: phone`. For a commit: `config.py: key, added in
-commit 3f2a91c and gone from the file since`.
+It prints where, never what: `notify.py:2: phone`. For a commit: `config.py: key (github-pat),
+added in commit 3f2a91c and gone from the file since`.
 
 A value is not reported when it says it is made up, so write examples and test data that way:
 
 - a phone number with 555 as its area code or exchange: `+15550001111`
 - an address at `example.com` (or `.example`, `.test`), or a `noreply` address
-- a key whose text has `test`, `fake`, `example`, `dummy` or `sample` in it
+- a key that is plainly not random, such as `sk-xxxxxxxx`: gitleaks passes over those
 - a home folder of `you`, `me`, `name` or `user`; or write `~` or a placeholder instead
 
 Anything else that is meant to be there (a contact address on a public page) is exempted by
@@ -227,9 +235,9 @@ env = { HOTEL_SECRETS_SKIP = "data/downloads assets/original.pixil" }
 
 Limits:
 
-- The patterns are our own, with no outside tool: the key formats are the published ones,
-  and a key in a format not listed is only found when its name says what it is. An
-  established scanner (gitleaks, detect-secrets) knows many more formats; neither is installed.
+- Gitleaks' general rule (`generic-api-key`) can fire on minified code. Copied libraries
+  belong in `HOTEL_SECRETS_SKIP`.
+- The personal-detail patterns are our own; gitleaks has none.
 - A person's name is not found. Nothing can tell a name from a word.
 - A commit that is already on a remote is not read. This check is about what a push would add.
 - A key found in a commit can't be exempted with a comment. Take it out of the history
